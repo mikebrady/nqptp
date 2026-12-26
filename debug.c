@@ -63,29 +63,34 @@ int debug_level() {
   return debuglev;
 }
 
+// Move on past what has just been written, and reduce the space remaining accordingly.
+static void advance(char **insertion_point, size_t *space_remaining) {
+  size_t written = strlen(*insertion_point);
+  if (written >= *space_remaining)
+    written = (*space_remaining > 0) ? *space_remaining - 1 : 0;
+  *insertion_point += written;
+  *space_remaining -= written;
+}
+
 char *generate_preliminary_string(char *buffer, size_t buffer_length, double tss, double tsl,
                                   const char *filename, const int linenumber, const char *prefix) {
   size_t space_remaining = buffer_length;
   char *insertion_point = buffer;
   if (debugger_show_elapsed_time) {
     snprintf(insertion_point, space_remaining, "% 20.9f", tss);
-    insertion_point = insertion_point + strlen(insertion_point);
-    space_remaining = space_remaining - strlen(insertion_point);
+    advance(&insertion_point, &space_remaining);
   }
   if (debugger_show_relative_time) {
     snprintf(insertion_point, space_remaining, "% 20.9f", tsl);
-    insertion_point = insertion_point + strlen(insertion_point);
-    space_remaining = space_remaining - strlen(insertion_point);
+    advance(&insertion_point, &space_remaining);
   }
   if (debugger_show_file_and_line) {
     snprintf(insertion_point, space_remaining, " \"%s:%d\"", filename, linenumber);
-    insertion_point = insertion_point + strlen(insertion_point);
-    space_remaining = space_remaining - strlen(insertion_point);
+    advance(&insertion_point, &space_remaining);
   }
   if (prefix) {
     snprintf(insertion_point, space_remaining, "%s", prefix);
-    insertion_point = insertion_point + strlen(insertion_point);
-    space_remaining = space_remaining - strlen(insertion_point);
+    advance(&insertion_point, &space_remaining);
   }
   return insertion_point;
 }

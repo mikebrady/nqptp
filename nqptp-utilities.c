@@ -21,6 +21,7 @@
 #include "general-utilities.h"
 #include <errno.h>
 #include <fcntl.h>   // fcntl etc.
+#include <unistd.h>  // close
 #include <ifaddrs.h> // getifaddrs
 #include <netinet/in.h>
 
@@ -53,6 +54,7 @@ void open_sockets_at_port(const char *node, uint16_t port,
   int ret;
 
   int sockets_opened = 0;
+  int last_error = 0;
 
   memset(&hints, 0, sizeof(hints));
   hints.ai_family = AF_UNSPEC;
@@ -69,6 +71,10 @@ void open_sockets_at_port(const char *node, uint16_t port,
 
   for (p = info; p; p = p->ai_next) {
     ret = 0;
+    if (sockets_open_stuff->sockets_open >= MAX_OPEN_SOCKETS) {
+      warn("Too many sockets -- not opening any more on port %u.", port);
+      break;
+    }
     int fd = socket(p->ai_family, p->ai_socktype, IPPROTO_UDP);
     int yes = 1;
 
@@ -95,8 +101,11 @@ void open_sockets_at_port(const char *node, uint16_t port,
       if (!ret)
         ret = bind(fd, p->ai_addr, p->ai_addrlen);
 
-      int flags = fcntl(fd, F_GETFL);
-      fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+      if (ret == 0) {
+        int flags = fcntl(fd, F_GETFL);
+        if ((flags == -1) || (fcntl(fd, F_SETFL, flags | O_NONBLOCK) == -1))
+          ret = -1;
+      }
 
       // one of the address families will fail on some systems that
       // report its availability. Do not complain.
@@ -109,15 +118,21 @@ void open_sockets_at_port(const char *node, uint16_t port,
         sockets_open_stuff->sockets[sockets_open_stuff->sockets_open].family = p->ai_family;
         sockets_open_stuff->sockets_open++;
         sockets_opened++;
+      } else {
+        last_error = errno;
+        close(fd); // don't leak the descriptor of a socket that could not be set up
       }
     }
   }
   freeaddrinfo(info);
   if (sockets_opened == 0) {
-    if (errno == EACCES) {
+    if (last_error == 0)
+      last_error = errno;
+    if (last_error == EACCES) {
       die("nqptp does not have permission to access port %u. It must (a) [Linux only] have been given CAP_NET_BIND_SERVICE capabilities using e.g. setcap or systemd's AmbientCapabilities, or (b) start as root.", port);
     } else {
-      die("nqptp is unable to listen on port %u. The error is: %d, \"%s\".", port, errno, strerror(errno));
+      die("nqptp is unable to listen on port %u. The error is: %d, \"%s\".", port, last_error,
+          strerror(last_error));
     }
   }
 }
@@ -133,7 +148,7 @@ void debug_print_buffer(int level, char * sender, char *buf, size_t buf_len) {
       char *obfp = obf + strlen(sender) + 1;
       unsigned int obfc;
       for (obfc = 0; obfc < buf_len; obfc++) {
-        snprintf(obfp, 3, "%02X", buf[obfc]);
+        snprintf(obfp, 3, "%02X", (unsigned int)(uint8_t)buf[obfc]);
         obfp += 2;
         if (obfc != buf_len - 1) {
           if (obfc % 32 == 31) {

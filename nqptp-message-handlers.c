@@ -32,11 +32,13 @@
 char hexcharbuffer[16384];
 
 char *hex_string(void *buf, size_t buf_len) {
-  char *tbuf = (char *)buf;
+  uint8_t *tbuf = (uint8_t *)buf;
   char *obfp = hexcharbuffer;
   size_t obfc;
+  if (buf_len > (sizeof(hexcharbuffer) - 1) / 2)
+    buf_len = (sizeof(hexcharbuffer) - 1) / 2; // make sure it fits, with its terminating NUL
   for (obfc = 0; obfc < buf_len; obfc++) {
-    snprintf(obfp, 3, "%02X", *tbuf);
+    snprintf(obfp, 3, "%02X", (unsigned int)*tbuf);
     obfp += 2;
     tbuf = tbuf + 1;
   };
@@ -562,7 +564,7 @@ void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *cl
       const size_t kMinValueLen = 28;   // orgId..scaledLastGmFreqChange
 
       if ((size_t)recv_len < consumed + kTlvHeaderLen) {
-        debug(2, "FollowUp TLV truncated -- no room for TLV header (recv_len %u, consumed %zu).",
+        debug(2, "FollowUp TLV truncated -- no room for TLV header (recv_len %zd, consumed %zu).",
               recv_len, consumed);
       } else {
         uint16_t tlvType = (uint16_t)((tlv[0] << 8) | tlv[1]);
@@ -570,7 +572,7 @@ void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *cl
 
         if ((size_t)recv_len < consumed + kTlvHeaderLen + tlvLen) {
           debug(2,
-                "FollowUp TLV truncated -- declared length %u exceeds packet (recv_len %u, "
+                "FollowUp TLV truncated -- declared length %u exceeds packet (recv_len %zd, "
                 "consumed %zu).",
                 tlvLen, recv_len, consumed);
         } else if (tlvType != 0x0003 || tlvLen < kMinValueLen) {
@@ -600,13 +602,18 @@ void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *cl
                                                ((uint32_t)val[25] << 16) |
                                                ((uint32_t)val[26] << 8) | val[27];
 
-            uint64_t last_tlv_clock = nctoh64((uint8_t *)buf + 86);
+            // This is only used in the debug output below. Don't read beyond the end of the
+            // packet that was actually received -- the rest of the buffer is stale.
+            const size_t kLastTlvClockOffset = 86;
+            uint64_t last_tlv_clock = 0;
+            if ((size_t)recv_len >= kLastTlvClockOffset + sizeof(uint64_t))
+              last_tlv_clock = nctoh64((uint8_t *)buf + kLastTlvClockOffset);
             uint64_t huh = offset - lpt;
 
             debug_print_buffer(2, clock_private_info->ip, buf, (size_t)recv_len);
             debug(2,
                   "Clock ID: %" PRIx64 ", %" PRIx64 ", %s, Origin: %016" PRIx64 ", LPT: %016" PRIx64
-                  ", Offset: %016" PRIx64 ", Universal Offset: %016" PRIx64 ", packet length: %u.",
+                  ", Offset: %016" PRIx64 ", Universal Offset: %016" PRIx64 ", packet length: %zd.",
                   clock_private_info->clock_id, last_tlv_clock, hex_string(lastGmPhaseChange, 12),
                   preciseOriginTimestamp, lpt, offset, huh, recv_len);
 

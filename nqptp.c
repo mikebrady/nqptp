@@ -132,15 +132,13 @@ void goodbye(void) {
   debug(1, "goodbye");
 }
 
-void intHandler(__attribute__((unused)) int k) {
-  debug(1, "exit on SIGINT");
-  exit(EXIT_SUCCESS);
-}
+// The signal handlers only record that a signal arrived. Logging, exit() and the cleanup in
+// goodbye() are not async-signal-safe, so they are done from the main loop instead.
+static volatile sig_atomic_t termination_signal = 0;
 
-void termHandler(__attribute__((unused)) int k) {
-  debug(1, "exit on SIGTERM");
-  exit(EXIT_SUCCESS);
-}
+void intHandler(__attribute__((unused)) int k) { termination_signal = SIGINT; }
+
+void termHandler(__attribute__((unused)) int k) { termination_signal = SIGTERM; }
 
 int main(int argc, char **argv) {
 #ifdef CONFIG_FOR_OPENBSD
@@ -280,6 +278,10 @@ int main(int argc, char **argv) {
   if (sockets_open_stuff.sockets_open > 0) {
 
     while (1) {
+      if (termination_signal != 0) {
+        debug(1, "exit on %s", termination_signal == SIGINT ? "SIGINT" : "SIGTERM");
+        exit(EXIT_SUCCESS);
+      }
       fd_set readSockSet;
       struct timeval timeout;
       FD_ZERO(&readSockSet);
@@ -455,9 +457,9 @@ int main(int argc, char **argv) {
 void send_awakening_announcement_sequence(const uint64_t clock_id, const char *clock_ip,
                                           const int ip_family, const uint8_t priority1,
                                           const uint8_t priority2) {
-  struct ptp_announce_message *msg;
+  struct ptp_announce_message announce_message;
+  struct ptp_announce_message *msg = &announce_message;
   size_t msg_length = sizeof(struct ptp_announce_message);
-  msg = malloc(msg_length);
   memset((void *)msg, 0, msg_length);
 
   uint64_t my_clock_id = get_self_clock_id();
@@ -539,7 +541,6 @@ void send_awakening_announcement_sequence(const uint64_t clock_id, const char *c
       freeaddrinfo(res);
     }
   }
-  free(msg);
 }
 
 uint64_t broadcasting_task(uint64_t call_time, __attribute__((unused)) void *private_data) {
