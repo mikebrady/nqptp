@@ -1,0 +1,105 @@
+diff --git a/nqptp-clock-sources.c b/nqptp-clock-sources.c
+index 0ef4b8f..3212022 100644
+--- a/nqptp-clock-sources.c
++++ b/nqptp-clock-sources.c
+@@ -61,6 +61,15 @@ int client_is_in_use(int client_id) {
+   return 0;
+ }
+ 
++// Names come from control messages, so check them before use. This is the same rule that
++// shairport-sync applies to its own configured name: a leading '/', no other '/', and between
++// 2 and 63 characters, so that the name fits in a client record with its terminating NUL.
++static int shm_interface_name_is_acceptable(const char *name) {
++  size_t len = strlen(name);
++  return (len >= 2) && (len < FIELD_SIZEOF(client_record, shm_interface_name)) &&
++         (name[0] == '/') && (strchr(name + 1, '/') == NULL);
++}
++
+ int get_client_id(char *client_shared_memory_interface_name) {
+   int response = -1; // signify not found
+   if (client_shared_memory_interface_name != NULL) {
+@@ -82,39 +91,66 @@ int get_client_id(char *client_shared_memory_interface_name) {
+           i++;
+       }
+       if (response != -1) {
++        // The name came from a control message, so check it before using it. It must be a
++        // plain POSIX shared memory name that fits in the record, with its terminating NUL.
++        if (shm_interface_name_is_acceptable(client_shared_memory_interface_name) == 0) {
++          warn("Rejecting an unacceptable shared memory interface name on the control port.");
++          return -1;
++        }
+         strncpy(clients[i].shm_interface_name, client_shared_memory_interface_name,
+-                sizeof(clients[i].shm_interface_name));
++                sizeof(clients[i].shm_interface_name) - 1);
++        clients[i].shm_interface_name[sizeof(clients[i].shm_interface_name) - 1] = '\0';
+         // create the named smi interface
+ 
+         // open a shared memory interface.
+         debug(2, "Create a shm interface named \"%s\"", clients[i].shm_interface_name);
+         clients[i].shm_fd = -1;
++        clients[i].shared_memory = NULL;
+ 
++        // Owner (NQPTP) read/write; everyone else read-only.
+         mode_t oldumask = umask(0);
+-        clients[i].shm_fd = shm_open(client_shared_memory_interface_name, O_RDWR | O_CREAT, 0666);
+-        if (clients[i].shm_fd == -1) {
+-          die("cannot open shared memory \"%s\".", client_shared_memory_interface_name);
+-        }
++        clients[i].shm_fd = shm_open(clients[i].shm_interface_name, O_RDWR | O_CREAT, 0644);
++        int shm_open_errno = errno;
+         (void)umask(oldumask);
+ 
+-        if (shm_ftruncate(clients[i].shm_fd, sizeof(struct shm_structure)) == -1) {
+-          die("failed to set size of shared memory \"%s\".", client_shared_memory_interface_name);
+-        }
+-
++        // A failure here is caused by a message from a client, so it must not stop the daemon:
++        // log it, release the slot and refuse this client.
++        const char *failure = NULL;
++        if (clients[i].shm_fd == -1) {
++          errno = shm_open_errno;
++          failure = "cannot open shared memory";
++        } else if (fchmod(clients[i].shm_fd, 0644) == -1) {
++          // O_CREAT leaves the mode of an existing segment (e.g. one left by an earlier run)
++          // unchanged, so set it explicitly.
++          failure = "cannot set the mode of shared memory";
++        } else if (shm_ftruncate(clients[i].shm_fd, sizeof(struct shm_structure)) == -1) {
++          failure = "failed to set size of shared memory";
++        } else {
+ #if defined(CONFIG_FOR_FREEBSD) || defined(CONFIG_FOR_DARWIN)
+-        clients[i].shared_memory =
+-            (struct shm_structure *)mmap(NULL, sizeof(struct shm_structure), PROT_READ | PROT_WRITE,
+-                                         MAP_SHARED, clients[i].shm_fd, 0);
++          clients[i].shared_memory = (struct shm_structure *)mmap(
++              NULL, sizeof(struct shm_structure), PROT_READ | PROT_WRITE, MAP_SHARED,
++              clients[i].shm_fd, 0);
+ #endif
+-
+ #ifdef CONFIG_FOR_LINUX
+-        clients[i].shared_memory =
+-            (struct shm_structure *)mmap(NULL, sizeof(struct shm_structure), PROT_READ | PROT_WRITE,
+-                                         MAP_LOCKED | MAP_SHARED, clients[i].shm_fd, 0);
++          clients[i].shared_memory = (struct shm_structure *)mmap(
++              NULL, sizeof(struct shm_structure), PROT_READ | PROT_WRITE,
++              MAP_LOCKED | MAP_SHARED, clients[i].shm_fd, 0);
+ #endif
++          if (clients[i].shared_memory == (struct shm_structure *)MAP_FAILED) {
++            clients[i].shared_memory = NULL;
++            failure = "failed to mmap shared memory";
++          }
++        }
+ 
+-        if (clients[i].shared_memory == (struct shm_structure *)-1) {
+-          die("failed to mmap shared memory \"%s\".", client_shared_memory_interface_name);
++        if (failure != NULL) {
++          warn("%s \"%s\": %s.", failure, clients[i].shm_interface_name, strerror(errno));
++          if (clients[i].shm_fd != -1) {
++            (void)close(clients[i].shm_fd);
++            (void)shm_unlink(clients[i].shm_interface_name); // don't leave an unusable segment
++          }
++          clients[i].shm_fd = -1;
++          clients[i].shm_interface_name[0] = '\0'; // vacate the slot
++          return -1;
+         }
+ 
+         if ((close(clients[i].shm_fd) == -1)) {
