@@ -33,6 +33,8 @@ void handle_sync(char *buf, ssize_t recv_len, clock_source_private_data *clock_p
 void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *clock_private_info,
                       int client_id, uint64_t reception_time);
 
-void handle_control_port_messages(char *buf, ssize_t recv_len, uint64_t reception_time);
+
+// process a "T", "B", "E" or "P" command (with any arguments) for a client
+void process_client_command(int client_id, char *args, uint64_t reception_time);
 
 #endif

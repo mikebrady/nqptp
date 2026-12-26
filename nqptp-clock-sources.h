@@ -79,6 +79,9 @@ typedef struct {
   int clock_is_active;
   uint64_t clock_validity_expiration_time;
   int reset_clock_smoothing;
+  // The serial number of the control connection that owns this client, or 0 if there is none.
+  // A client is created by a control connection and removed when the connection ends.
+  uint32_t owner_connection;
 } client_record;
 
 extern client_record clients[MAX_CLIENTS];
@@ -92,6 +95,12 @@ void update_clock_self_identifications(clock_source_private_data *clocks_private
 void manage_clock_sources(uint64_t reception_time, clock_source_private_data *clocks_private_info);
 
 int get_client_id(char *client_shared_memory_interface_name);
+// the id of the client with this name, or -1. Does not create anything.
+int find_client_by_name(const char *client_shared_memory_interface_name);
+// put the client back to its initial state: no clocks, inactive, shared memory cleared
+void reset_client_state(int client_id);
+// is this a name that can safely be used for a shared memory interface?
+int shm_interface_name_is_acceptable(const char *name);
 const char *get_client_name(int client_id);
 // non-zero if this client slot currently holds a live named interface
 int client_is_in_use(int client_id);

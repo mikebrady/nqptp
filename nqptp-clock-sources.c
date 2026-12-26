@@ -64,10 +64,36 @@ int client_is_in_use(int client_id) {
 // Names come from control messages, so check them before use. This is the same rule that
 // shairport-sync applies to its own configured name: a leading '/', no other '/', and between
 // 2 and 63 characters, so that the name fits in a client record with its terminating NUL.
-static int shm_interface_name_is_acceptable(const char *name) {
+int shm_interface_name_is_acceptable(const char *name) {
   size_t len = strlen(name);
   return (len >= 2) && (len < FIELD_SIZEOF(client_record, shm_interface_name)) &&
          (name[0] == '/') && (strchr(name + 1, '/') == NULL);
+}
+
+int find_client_by_name(const char *client_shared_memory_interface_name) {
+  int i;
+  if (client_shared_memory_interface_name != NULL)
+    for (i = 0; i < MAX_CLIENTS; i++)
+      if ((clients[i].shm_interface_name[0] != '\0') &&
+          (strcmp(clients[i].shm_interface_name, client_shared_memory_interface_name) == 0))
+        return i;
+  return -1;
+}
+
+void reset_client_state(int client_id) {
+  if (client_is_in_use(client_id) == 0)
+    return;
+  client_record *client = &clients[client_id];
+  if (client->shared_memory != NULL) {
+    // zero it
+    memset(client->shared_memory, 0, sizeof(struct shm_structure));
+    client->shared_memory->version = NQPTP_SHM_STRUCTURES_VERSION;
+  }
+  // start this client with an empty timing peer group of its own
+  memset(client->clocks_private, 0, sizeof(client->clocks_private));
+  client->clock_is_active = 0;
+  client->clock_validity_expiration_time = 0;
+  client->reset_clock_smoothing = 0;
 }
 
 int get_client_id(char *client_shared_memory_interface_name) {
@@ -94,7 +120,7 @@ int get_client_id(char *client_shared_memory_interface_name) {
         // The name came from a control message, so check it before using it. It must be a
         // plain POSIX shared memory name that fits in the record, with its terminating NUL.
         if (shm_interface_name_is_acceptable(client_shared_memory_interface_name) == 0) {
-          warn("Rejecting an unacceptable shared memory interface name on the control port.");
+          warn("Rejecting an unacceptable shared memory interface name on the control connection.");
           return -1;
         }
         strncpy(clients[i].shm_interface_name, client_shared_memory_interface_name,
@@ -157,15 +183,8 @@ int get_client_id(char *client_shared_memory_interface_name) {
           warn("error closing \"%s\" after mapping.", client_shared_memory_interface_name);
         }
 
-        // zero it
-        memset(clients[i].shared_memory, 0, sizeof(struct shm_structure));
-        clients[i].shared_memory->version = NQPTP_SHM_STRUCTURES_VERSION;
-
-        // start this client with an empty timing peer group of its own
-        memset(clients[i].clocks_private, 0, sizeof(clients[i].clocks_private));
-        clients[i].clock_is_active = 0;
-        clients[i].clock_validity_expiration_time = 0;
-        clients[i].reset_clock_smoothing = 0;
+        clients[i].owner_connection = 0; // not owned by any control connection
+        reset_client_state(i);
       } else {
         debug(1, "could not create a client record for client \"%s\".",
               client_shared_memory_interface_name);
@@ -193,6 +212,7 @@ int delete_client(int client_id) {
         response = -1;
       }
     }
+    clients[client_id].owner_connection = 0;
     clients[client_id].shm_interface_name[0] = '\0'; // remove the name to signify it's vacant
   }
   return response;

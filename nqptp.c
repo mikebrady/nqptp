@@ -21,6 +21,7 @@
 #include "debug.h"
 #include "general-utilities.h"
 #include "nqptp-clock-sources.h"
+#include "nqptp-control-socket.h"
 #include "nqptp-message-handlers.h"
 #include "nqptp-ptp-definitions.h"
 #include "nqptp-utilities.h"
@@ -124,6 +125,7 @@ void goodbye(void) {
   // unmap and unlink every client's own shared memory interface. There is no
   // separate daemon-wide region any more -- a client that uses the default
   // name simply gets a client record called NQPTP_INTERFACE_NAME.
+  control_socket_close(); // removes the clients that the control connections own
   delete_clients();
 
   if (epoll_fd != -1)
@@ -249,23 +251,23 @@ int main(int argc, char **argv) {
 #endif
 
   // No shared memory interface is created here any more. Each client's SMI is
-  // created on demand by get_client_id() when that client first sends a control
-  // message naming it -- which every client already does, and which is exactly
-  // what shairport-sync's initial "T" is for. A single client using the default
-  // name gets a region called NQPTP_INTERFACE_NAME, so single-instance
-  // behaviour is unchanged.
+  // created on demand by get_client_id() when a client connects to the control
+  // socket and names it in its HELLO.
   //
   // Note this also removes the "is another copy of nqptp running already?"
-  // check that creating the fixed region used to provide; binding the control
-  // port below is now the only thing that detects a second daemon.
+  // check that creating the fixed region used to provide; binding ports 319
+  // and 320 above is now the only thing that detects a second daemon.
 
   ssize_t recv_len;
 
   char buf[BUFLEN];
 
-  // open control socket
-  open_sockets_at_port("localhost", NQPTP_CONTROL_PORT,
-                       &sockets_open_stuff); // this for messages from the client
+  // a write to a connection that has gone must give an error, not a signal
+  signal(SIGPIPE, SIG_IGN);
+
+  // open the control socket, which is the only way to control NQPTP
+  if (control_socket_open() != 0)
+    die("can not open the control socket \"%s\"", NQPTP_CONTROL_SOCKET_PATH);
 
   // start the timed tasks
   uint64_t broadcasting_task(uint64_t call_time, void *private_data);
@@ -295,8 +297,14 @@ int main(int argc, char **argv) {
 
       timeout.tv_sec = 0;
       timeout.tv_usec = 10000; // timeout after ten milliseconds
+      int control_max = control_socket_add_to_set(&readSockSet);
+      if (control_max > smax)
+        smax = control_max;
       int retval = select(smax + 1, &readSockSet, NULL, NULL, &timeout);
       uint64_t reception_time = get_time_now(); // use this if other methods fail
+      if (retval <= 0)
+        FD_ZERO(&readSockSet); // nothing is ready, whatever select did to the set
+      control_socket_service(&readSockSet, reception_time);
       if (retval > 0) {
         unsigned t;
         for (t = 0; t < sockets_open_stuff.sockets_open; t++) {
@@ -366,8 +374,6 @@ int main(int argc, char **argv) {
               }
               // check if it's a control port message before checking for the length of the
               // message.
-            } else if (receiver_port == NQPTP_CONTROL_PORT) {
-              handle_control_port_messages(buf, recv_len, packet_time);
             } else if (recv_len >= (ssize_t)sizeof(struct ptp_common_message_header)) {
 
               // check its credentials

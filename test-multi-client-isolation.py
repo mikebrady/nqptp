@@ -9,7 +9,7 @@ shairport-sync sends when a room leaves an AirPlay 2 group -- ran "delete all
 the clocks" and zeroed the master clock that every OTHER instance on the box was
 still reading. Those instances stopped playing and never recovered.
 
-The test drives nqptp's control port directly, so it needs no AirPlay sender and
+The test drives nqptp's control socket directly, so it needs no AirPlay sender and
 no PTP traffic. Each client's master clock is poisoned with a distinct value by
 mmapping its region, standing in for a clock it had acquired. Then one client
 sends the bare "T" a departing room sends, and we check who got cleared.
@@ -27,13 +27,13 @@ import subprocess
 import sys
 import time
 
-CONTROL_PORT = 9000
-SHM_SIZE = 72          # sizeof(struct shm_structure)
+SOCKET_PATH = "/var/run/nqptp/control"
+SHM_SIZE = 88          # sizeof(struct shm_structure)
 VERSION_OFF = 0        # uint16_t version
 MAIN_OFF = 8           # shm_structure_set main
-SECONDARY_OFF = 40     # shm_structure_set secondary
+SECONDARY_OFF = 48     # shm_structure_set secondary
 MASTER_CLOCK_ID_OFF = 0  # first field of a shm_structure_set
-EXPECTED_SMI_VERSION = 10
+EXPECTED_SMI_VERSION = 12
 
 KITCHEN = "/nqptp-test-kitchen"
 FOYER = "/nqptp-test-foyer"
@@ -49,10 +49,34 @@ def check(ok, description):
     return ok
 
 
-def send(sock, message):
-    # shairport-sync sends the interface name, a space, then the command.
-    sock.sendto(message.encode() + b"\0", ("127.0.0.1", CONTROL_PORT))
-    time.sleep(0.25)
+class Connections:
+    """One control connection per client name, made when the name is first used."""
+
+    def __init__(self):
+        self.by_name = {}
+
+    def send(self, message):
+        # "<interface name> <command>", as the clients used to send it as a datagram
+        name, command = message.split(" ", 1)
+        if name not in self.by_name:
+            c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            c.connect(SOCKET_PATH)
+            c.sendall(("HELLO 1 %s\n" % name).encode())
+            reply = b""
+            while not reply.endswith(b"\n"):
+                reply += c.recv(64)
+            check(reply.startswith(b"OK 1 smi"), "HELLO for %s accepted (got %r)" % (name, reply))
+            self.by_name[name] = c
+        self.by_name[name].sendall(command.encode() + b"\n")
+        time.sleep(0.25)
+
+    def close(self):
+        for c in self.by_name.values():
+            c.close()
+
+
+def send(conns, message):
+    conns.send(message)
 
 
 def shm_path(name):
@@ -102,7 +126,7 @@ def main():
         if daemon.poll() is not None:
             sys.exit("nqptp exited immediately:\n" + daemon.stdout.read().decode())
 
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock = Connections()
 
         print("two clients, each starting timing and playing:")
         for name in (KITCHEN, FOYER):

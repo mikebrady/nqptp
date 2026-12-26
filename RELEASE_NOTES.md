@@ -1,4 +1,18 @@
-## Version: 1.2.9-dev-19-g7ddc72e.
+## Version: 1.2.9-dev-??, smi12
+**Control by Unix-domain socket (incompatible change)**
+* NQPTP is now controlled through a connection to a Unix-domain stream socket at `/var/run/nqptp/control`. A client opens a connection and names the shared memory interface it wants. NQPTP creates the interface and removes it when the connection closes, however that happens -- including if the client crashes or is killed. The client is told if NQPTP goes away. The protocol is described in `nqptp-shm-structures.h`.
+* The UDP control port, port 9000, has been removed. This closes a window in which the port could be taken by another process, and means that local processes can no longer send NQPTP control messages as datagrams. The socket is, for now, open to all local users.
+* The Shared Memory Interface (SMI) version is now 12, i.e. `smi12`. The version number now covers the control interface as well as the layout of the shared memory structures, which is unchanged:
+```
+$ nqptp -V
+Version: 1.2.9-dev-??. Shared Memory Interface Version: smi12.
+```
+* NQPTP and Shairport Sync must be updated together. A Shairport Sync at `smi11` can not control this NQPTP, and this NQPTP can not be controlled by it. Shairport Sync will say that NQPTP may be missing or obsolete and will fall back to classic AirPlay operation.
+* Shared memory interfaces are now created with mode `0644`, so only NQPTP can write to them, and a failure to create one no longer stops NQPTP.
+* NQPTP now stops with an error message if it can not open the control socket. On systems with systemd, `nqptp.service` creates the directory `/var/run/nqptp`. Elsewhere, NQPTP creates it.
+* The control socket is not yet available on OpenBSD, where NQPTP's `pledge()` promises do not allow it. NQPTP will not start there for now.
+
+## Version: 1.2.9-dev-19-g7ddc72e, smi11
 Make NQPTP a little more robust by improving parameter checking.
 
 ## Version: 1.2.9-dev-14-g0c6e601, smi11

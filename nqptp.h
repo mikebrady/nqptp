@@ -34,10 +34,9 @@
 // This is what is provided to the client.
 
 // An NQPTP client interface communicates through a shared memory interface named by the
-// shm_interface_name It provides the shm_interface_name at the start of every control message it
-// sends through port 9000. Following the name, the client can specify the members -- the "PTP
-// Instances" -- of a "PTP Network" it wishes to monitor. This is a "timing group" in AirPlay 2
-// parlance, it seems.
+// shm_interface_name. The client provides the name in the HELLO that starts its control
+// connection. Following that, the client can specify the members -- the "PTP Instances" -- of a
+// "PTP Network" it wishes to monitor. This is a "timing group" in AirPlay 2 parlance, it seems.
 
 void send_awakening_announcement_sequence(const uint64_t clock_id, const char *clock_ip,
                                           const int ip_family, const uint8_t priority1,

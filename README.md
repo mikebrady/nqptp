@@ -114,7 +114,9 @@ In Linux, `nqptp` runs as a low-priviliged user but is given special access to p
 In FreeBSD, `nqptp` runs as `root` user.
 
 ## Programming Notes
-Commands and status information are sent to `nqptp` over port 9000. 
+Commands are sent to `nqptp` over a Unix-domain stream socket at `/var/run/nqptp/control`. The protocol is described in `nqptp-shm-structures.h`. A client opens a connection, says which shared memory interface it wants, and closes the connection when it has finished. `nqptp` removes the interface when the connection closes, however that happens.
+
+The interface version number, which `nqptp -V` reports, covers both this protocol and the layout of the shared memory structures.
 
 Information about the PTP clock is provided via a [POSIX shared memory](https://pubs.opengroup.org/onlinepubs/007908799/xsh/shm_open.html) interface. 
 
