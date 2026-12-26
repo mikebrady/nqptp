@@ -1,3 +1,6 @@
+## Version: 1.2.9-dev-19-g7ddc72e.
+Make NQPTP a little more robust by improving parameter checking.
+
 ## Version: 1.2.9-dev-14-g0c6e601, smi11
 **BugFix**
 * On macOS (Darwin), stop setting the priority of the main thread in Linux fashion. It actually demotes the thread's priority to a very low level on macOS (Darwin). ATM, we don't set the thread priority on macOS.
