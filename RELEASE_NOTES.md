@@ -1,5 +1,5 @@
 ## Version 1.2.10-dev.
-Make NQPTP a little more robust by improving parameter checking. Tidy up a few inconsequential matters.
+Make NQPTP a little more robust by improving parameter checking. Tidy up a few inconsequential issues.
 
 ## Version: 1.2.9-dev-14-g0c6e601, smi11
 **BugFix**
