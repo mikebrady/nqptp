@@ -26,6 +26,10 @@
 typedef enum { clock_is_in_use, clock_is_master } clock_flags;
 
 // information about each clock source
+// A clock that sends this many Announces without any Follow_Up is woken, once. Announces are
+// expected every 0.25 seconds, so five Announces take about one second to arrive.
+#define ANNOUNCEMENTS_BEFORE_WAKEUP 5
+
 typedef struct {
   char ip[64]; // 64 is nicely aligned and bigger than INET6_ADDRSTRLEN (46)
   int family;  // AF_INET or AF_INET6
@@ -51,10 +55,15 @@ typedef struct {
   uint16_t grandmasterVariance;
   uint8_t grandmasterPriority2;
   uint64_t grandmasterIdentity;
+  uint64_t reported_grandmaster; // the grandmaster that was last logged
   uint16_t stepsRemoved;
   int64_t grandmasterChangeOffset;
   int identical_previous_preciseOriginTimestamp_count;
-  int wakeup_sent;
+  int has_expected_clock_id;   // non-zero if the client said what the clock's identity should be
+  uint64_t expected_clock_id;  // ... which is this
+  int mismatch_reported;       // set when a message with a different clock identity has been logged
+  int is_main_address; // 1 for the first address in the timing peer list, the one used for timing;
+                       // 0 for the others, which are only watched for Follow_Up messages
 
 } clock_source_private_data;
 
@@ -79,6 +88,7 @@ typedef struct {
   int clock_is_active;
   uint64_t clock_validity_expiration_time;
   int reset_clock_smoothing;
+  int first_follow_up_seen; // set when a Follow_Up arrives from any address in the timing peer list
   // The serial number of the control connection that owns this client, or 0 if there is none.
   // A client is created by a control connection and removed when the connection ends.
   uint32_t owner_connection;

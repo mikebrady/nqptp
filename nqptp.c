@@ -419,21 +419,40 @@ int main(int argc, char **argv) {
                     clocks_private[the_clock].time_of_last_use =
                         packet_time; // for garbage collection
                     // debug_print_buffer(1, sender_string, buf, recv_len); 
-                    switch (buf[0] & 0xF) {
-                    case Announce:
-                      handle_announce(buf, recv_len, &clocks_private[the_clock], packet_time);
-                      break;
-                    case Follow_Up:
-                      handle_follow_up(buf, recv_len, &clocks_private[the_clock], client_id,
-                                       packet_time);
-                      break;
-                    case Sync:
-                      handle_sync(buf, recv_len, &clocks_private[the_clock], packet_time);
-                      break;
-                    default:
-                      debug_print_buffer(2, sender_string, buf,
-                                         recv_len); // unusual messages will have debug level 1.
-                      break;
+                    // Messages are ignored if the client has said what the clock's identity should
+                    // be, and they come from an address that carries neither it nor the identity
+                    // of that clock's grandmaster.
+                    uint64_t packet_clock_id = 0;
+                    if (recv_len >= 28) {
+                      packet_clock_id = nctohl((const uint8_t *)&buf[20]);
+                      packet_clock_id = (packet_clock_id << 32) + nctohl((const uint8_t *)&buf[24]);
+                    }
+                    int clock_id_is_acceptable = packet_clock_id_is_acceptable(
+                        client_id, clocks_private, the_clock, packet_clock_id, sender_string);
+                    if (clock_id_is_acceptable == 0) {
+                      // do nothing
+                    } else if (clocks_private[the_clock].is_main_address == 0) {
+                      // not the main address, so just note a Follow_Up and do nothing else
+                      if ((buf[0] & 0xF) == Follow_Up)
+                        note_follow_up(client_id, &clocks_private[the_clock]);
+                    } else {
+                      switch (buf[0] & 0xF) {
+                      case Announce:
+                        handle_announce(buf, recv_len, &clocks_private[the_clock], packet_time);
+                        break;
+                      case Follow_Up:
+                        note_follow_up(client_id, &clocks_private[the_clock]);
+                        handle_follow_up(buf, recv_len, &clocks_private[the_clock], client_id,
+                                         packet_time);
+                        break;
+                      case Sync:
+                        handle_sync(buf, recv_len, &clocks_private[the_clock], packet_time);
+                        break;
+                      default:
+                        debug_print_buffer(2, sender_string, buf,
+                                           recv_len); // unusual messages will have debug level 1.
+                        break;
+                      }
                     }
                   } // otherwise, just forget it for this client
                 }
@@ -560,22 +579,29 @@ uint64_t broadcasting_task(uint64_t call_time, __attribute__((unused)) void *pri
     clock_source_private_data *clocks_private = clients[client_id].clocks_private;
     int i;
     for (i = 0; i < MAX_CLOCKS; i++) {
-      if (clocks_private[i].announcements_without_followups == 3) {
+      if (clocks_private[i].announcements_without_followups == ANNOUNCEMENTS_BEFORE_WAKEUP) {
         if (clocks_private[i].follow_up_number == 0) {
-          debug(1,
-                "Attempt to awaken a silent clock %" PRIx64
-                ", index %u, at follow_up_number %u at IP %s for client \"%s\".",
-                clocks_private[i].clock_id, i, clocks_private[i].follow_up_number,
-                clocks_private[i].ip, get_client_name(client_id));
-
           // send an Announce message to attempt to waken this silent PTP clock by
           // getting it to negotiate with an apparently better clock
           // that then immediately sends another Announce message indicating that it's inferior
+          // -- but only if no Follow_Up has been received from any of the sender's addresses.
 
-          clocks_private[i].announcements_without_followups++; // set to 4 to indicate done/parked
-          send_awakening_announcement_sequence(
-              clocks_private[i].clock_id, clocks_private[i].ip, clocks_private[i].family,
-              clocks_private[i].grandmasterPriority1, clocks_private[i].grandmasterPriority2);
+          clocks_private[i].announcements_without_followups++; // +1 means done/parked
+          if (clients[client_id].first_follow_up_seen == 0) {
+            debug(1,
+                  "Attempt to awaken a silent clock %" PRIx64
+                  ", index %u, at follow_up_number %u at IP %s for client \"%s\".",
+                  clocks_private[i].clock_id, i, clocks_private[i].follow_up_number,
+                  clocks_private[i].ip, get_client_name(client_id));
+            send_awakening_announcement_sequence(
+                clocks_private[i].clock_id, clocks_private[i].ip, clocks_private[i].family,
+                clocks_private[i].grandmasterPriority1, clocks_private[i].grandmasterPriority2);
+          } else {
+            debug(1,
+                  "No attempt to awaken clock %" PRIx64
+                  " at IP %s for client \"%s\": a Follow_Up has been received from another address.",
+                  clocks_private[i].clock_id, clocks_private[i].ip, get_client_name(client_id));
+          }
         } else {
           debug(3,
                 "Silent clock %" PRIx64

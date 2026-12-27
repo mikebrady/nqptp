@@ -17,6 +17,7 @@
  * Commercial licensing is also available.
  */
 #include <arpa/inet.h> // ntohl and ntohs
+#include <ctype.h>   // isxdigit
 #include <string.h>    //strsep
 
 #include <stdio.h>  // snprintf
@@ -122,6 +123,7 @@ void process_client_command(int client_id, char *args, uint64_t reception_time) 
     } else if ((command == NULL) || ((strcmp(command, "T") == 0) && (ip_list == NULL))) {
       debug(2, "Stop Timing for client \"%s\".", get_client_name(client_id));
       client->clock_is_active = 0;
+      client->first_follow_up_seen = 0;
       debug(2, "Clear timing peer group.");
       // Clear only THIS client's clocks. When this cleared a daemon-wide
       // table, a room leaving an AirPlay 2 group took every other room on
@@ -132,44 +134,144 @@ void process_client_command(int client_id, char *args, uint64_t reception_time) 
       }
       // this client's SMI may have obsolete stuff in it
       update_master_clock_info(client_id, 0, NULL, 0, 0, 0, 0);
-    } else {
+    } else if (strcmp(command, "T") == 0) {
       debug(2, "Start Timing for client \"%s\".", get_client_name(client_id));
+      // Split the list of addresses into tokens. Empty tokens (from repeated spaces) are skipped
+      // and anything beyond the size of the clock table could not be used anyway.
+      char *address[MAX_CLOCKS];
+      int addresses = 0;
+      char *token;
+      while ((addresses < MAX_CLOCKS) && ((token = strsep(&ip_list, " ")) != NULL)) {
+        if (token[0] != '\0')
+          address[addresses++] = token;
+      }
+      if ((ip_list != NULL) && (ip_list[0] != '\0'))
+        debug(1, "Timing peer list for client \"%s\" is too long. Ignoring the excess.",
+              get_client_name(client_id));
+
+      // The first item may be the identity of the clock: 16 hexadecimal digits, or "-" if unknown.
+      // Addresses always contain a '.' or a ':', so they can not be mistaken for it.
+      int has_expected_clock_id = 0;
+      uint64_t expected_clock_id = 0;
+      char **addresses_start = address;
+      if (addresses > 0) {
+        int is_id = (strlen(address[0]) == 16) ? 1 : 0;
+        size_t d;
+        for (d = 0; (is_id != 0) && (d < 16); d++)
+          if (isxdigit((unsigned char)address[0][d]) == 0)
+            is_id = 0;
+        if (is_id != 0) {
+          has_expected_clock_id = 1;
+          expected_clock_id = strtoull(address[0], NULL, 16);
+        }
+        if ((is_id != 0) || (strcmp(address[0], "-") == 0)) {
+          addresses_start = address + 1;
+          addresses--;
+        }
+      }
+
+      // Keep what is known about an address that is in the new list, and delete the rest.
       int gc;
       for (gc = 0; gc < MAX_CLOCKS; gc++) {
-        memset(&clock_private_info[gc], 0, sizeof(clock_source_private_data));
+        if ((clock_private_info[gc].flags & (1 << clock_is_in_use)) == 0)
+          continue;
+        int in_new_list = 0;
+        int a;
+        for (a = 0; (in_new_list == 0) && (a < addresses); a++)
+          if (strcasecmp(addresses_start[a], (const char *)&clock_private_info[gc].ip) == 0)
+            in_new_list = 1;
+        // a record for a different clock, found at the same address, is not kept
+        if ((in_new_list != 0) && (has_expected_clock_id != 0) &&
+            (clock_private_info[gc].clock_id != 0) &&
+            (clock_private_info[gc].clock_id != expected_clock_id))
+          in_new_list = 0;
+        if (in_new_list != 0) {
+          // to allow a possibly silent clock to be revisited when it is in a timing peer list
+          clock_private_info[gc].announcements_without_followups = 0;
+          clock_private_info[gc].follow_up_number = 0;
+          debug(2, "Keep the clock record for %s.", (const char *)&clock_private_info[gc].ip);
+        } else {
+          debug(2, "Delete the clock record for %s.", (const char *)&clock_private_info[gc].ip);
+          memset(&clock_private_info[gc], 0, sizeof(clock_source_private_data));
+        }
       }
-      if (strcmp(command, "T") == 0) {
-        int i;
-        for (i = 0; i < MAX_CLOCKS; i++) {
-          clock_private_info[i].announcements_without_followups =
-              0; // to allow a possibly silent clock to be revisited when added to a timing
-                 // peer list
-          clock_private_info[i].follow_up_number = 0;
-        }
 
-        // take the first ip and make it the master, permanently
-
-        if (ip_list != NULL) {
-          char *new_ip = strsep(&ip_list, " ");
-          // look for the IP in the list of clocks, and create an inert entry if not there
-          if ((new_ip != NULL) && (new_ip[0] != 0)) {
-            int t = find_clock_source_record(new_ip, clock_private_info);
-            if (t == -1)
-              t = create_clock_source_record(new_ip, clock_private_info);
-            if (t != -1) { // if the clock table is not full, okay
-              debug(2, "Monitor clock at %s.", new_ip);
-            }
-            // otherwise, drop it
-          }
+      // Monitor every address in the list. The first is the main address, which is the one used
+      // for timing. The others are only watched for Follow_Up messages.
+      int a;
+      for (a = 0; a < addresses; a++) {
+        // look for the IP in the list of clocks, and create an entry if not there
+        int t = find_clock_source_record(addresses_start[a], clock_private_info);
+        if (t == -1)
+          t = create_clock_source_record(addresses_start[a], clock_private_info);
+        if (t != -1) { // if the clock table is not full, okay
+          clock_private_info[t].is_main_address = (a == 0) ? 1 : 0;
+          clock_private_info[t].has_expected_clock_id = has_expected_clock_id;
+          clock_private_info[t].expected_clock_id = expected_clock_id;
+          clock_private_info[t].mismatch_reported = 0;
+          if (a == 0)
+            debug(2, "Monitor clock at %s.", addresses_start[a]);
+          else
+            debug(2, "Watch for Follow_Up messages from %s.", addresses_start[a]);
         }
-        // a new clock timing record will be started now
-        debug(2, "reset clock_validity_expiration_time to 5.0 seconds in the future.");
-        client->clock_validity_expiration_time =
-            reception_time + 5000000000L; // clock can stop as soon as 6 seconds after a "T"
-      } else {
-        warn("Unrecognised string on the control connection.");
+        // otherwise, drop it
+      }
+      // a new clock timing record will be started now
+      debug(2, "reset clock_validity_expiration_time to 5.0 seconds in the future.");
+      client->clock_validity_expiration_time =
+          reception_time + 5000000000L; // clock can stop as soon as 6 seconds after a "T"
+    } else {
+      warn("Unrecognised string on the control connection.");
+    }
+  }
+}
+
+int packet_clock_id_is_acceptable(int client_id, clock_source_private_data *clocks_private,
+                                  int the_clock, uint64_t packet_clock_id, const char *address) {
+  int response = 1;
+  clock_source_private_data *record = &clocks_private[the_clock];
+  if (record->has_expected_clock_id != 0) {
+    int matches = (packet_clock_id == record->expected_clock_id) ? 1 : 0;
+    if ((matches == 0) && (record->is_main_address == 0)) {
+      // another address: it is okay if the message is from the grandmaster of the main clock
+      uint64_t grandmaster = 0;
+      int c;
+      for (c = 0; (grandmaster == 0) && (c < MAX_CLOCKS); c++)
+        if (((clocks_private[c].flags & (1 << clock_is_in_use)) != 0) &&
+            (clocks_private[c].is_main_address != 0))
+          grandmaster = clocks_private[c].grandmasterIdentity;
+      matches = ((grandmaster != 0) && (packet_clock_id == grandmaster)) ? 1 : 0;
+    }
+    if (matches != 0) {
+      record->mismatch_reported = 0; // so a later mismatch will be reported
+    } else {
+      if (record->is_main_address == 0)
+        response = 0;
+      if (record->mismatch_reported == 0) {
+        record->mismatch_reported = 1;
+        if (response == 0)
+          debug(1,
+                "Ignoring PTP messages from %s for client \"%s\": the clock identity is %" PRIx64
+                ", which is neither the expected %" PRIx64 " nor its grandmaster.",
+                address, get_client_name(client_id), packet_clock_id, record->expected_clock_id);
+        else
+          debug(1,
+                "The clock identity of PTP messages from the main address %s for client \"%s\" is "
+                "%" PRIx64 ", not the expected %" PRIx64 ". They are not ignored.",
+                address, get_client_name(client_id), packet_clock_id, record->expected_clock_id);
       }
     }
+  }
+  return response;
+}
+
+void note_follow_up(int client_id, clock_source_private_data *clock_private_info) {
+  client_record *client = &clients[client_id];
+  if (client->first_follow_up_seen == 0) {
+    client->first_follow_up_seen = 1;
+    debug(1, "First Follow_Up for client \"%s\" is from %s (%s).", get_client_name(client_id),
+          clock_private_info->ip,
+          clock_private_info->is_main_address != 0 ? "the main address" : "another address");
   }
 }
 
@@ -193,9 +295,10 @@ void handle_announce(char *buf, ssize_t recv_len, clock_source_private_data *clo
     debug(2, "announcement seen from %" PRIx64 " at %s.", clock_private_info->clock_id,
           clock_private_info->ip);
 
-    if (clock_private_info->announcements_without_followups < 5) // don't keep going forever
-      // a value of 4 means it's parked --
-      // it has seen three, poked the clock and doesn't want to do any more.
+    if (clock_private_info->announcements_without_followups <
+        ANNOUNCEMENTS_BEFORE_WAKEUP + 2) // don't keep going forever
+      // a value of ANNOUNCEMENTS_BEFORE_WAKEUP + 1 means it's parked --
+      // it has seen enough Announces, poked the clock and doesn't want to do any more.
       clock_private_info->announcements_without_followups++;
 
     uint64_t grandmaster_clock_id = nctohl(&msg->announce.grandmasterIdentity[0]);
@@ -219,12 +322,18 @@ void handle_announce(char *buf, ssize_t recv_len, clock_source_private_data *clo
     clock_private_info->stepsRemoved = stepsRemoved;
     clock_private_info->clock_port_number = sourcePortID;
 
-    if (clock_private_info->wakeup_sent == 0) {
-      send_awakening_announcement_sequence(
-          clock_private_info->clock_id, clock_private_info->ip, clock_private_info->family,
-          clock_private_info->grandmasterPriority1, clock_private_info->grandmasterPriority2);
-      clock_private_info->wakeup_sent = 1;
+    if (clock_private_info->reported_grandmaster != grandmaster_clock_id) {
+      clock_private_info->reported_grandmaster = grandmaster_clock_id;
+      debug(1, "The grandmaster of clock %" PRIx64 " at %s is %" PRIx64 " (%s).",
+            clock_private_info->clock_id, clock_private_info->ip, grandmaster_clock_id,
+            grandmaster_clock_id == clock_private_info->clock_id ? "the clock itself"
+                                                                 : "another clock");
     }
+
+    // Don't send the first Announce here, straight away -- the clock may already be sending Sync
+    // messages, in which case it doesn't need to be woken up. If it really is silent, the
+    // broadcasting_task will wake it after ANNOUNCEMENTS_BEFORE_WAKEUP Announces without a
+    // Follow_Up.
   }
 }
 

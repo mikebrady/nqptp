@@ -42,7 +42,18 @@ def shm_path(name):
 def connect():
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(5)
-    s.connect(SOCKET_PATH)
+    # when many connections are made at once, the listen queue can be full for a moment
+    attempts = 0
+    connected = False
+    while not connected:
+        try:
+            s.connect(SOCKET_PATH)
+            connected = True
+        except BlockingIOError:
+            attempts += 1
+            if attempts > 500:
+                raise
+            time.sleep(0.01)
     return s
 
 
@@ -120,12 +131,20 @@ def wait_until(predicate, timeout=3.0):
     return predicate()
 
 
+LOG_PATH = "/tmp/nqptp-control-test.log"
+
+
+def log_text():
+    with open(LOG_PATH, errors="replace") as f:
+        return f.read()
+
+
 def start_daemon(binary):
-    d = subprocess.Popen([binary, "-vv"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    d = subprocess.Popen([binary, "-vv"], stdout=open(LOG_PATH, "wb"), stderr=subprocess.STDOUT)
     if not wait_until(lambda: os.path.exists(SOCKET_PATH) or d.poll() is not None, 3):
         pass
     if d.poll() is not None:
-        sys.exit("nqptp exited immediately:\n" + d.stdout.read().decode())
+        sys.exit("nqptp exited immediately:\n" + log_text())
     time.sleep(0.2)
     return d
 
@@ -243,8 +262,8 @@ def main():
         wait_until(lambda: not exists(A + "2"))
 
         s, reply = hello(A + "3")
-        s.sendall(b"x" * 600)
-        check(is_closed(s, 2), "a line over 512 bytes closes the connection")
+        s.sendall(b"x" * 4200)
+        check(is_closed(s, 2), "a line over 4096 bytes closes the connection")
         s.close()
         s, reply = hello(A + "3")
         s.sendall(b"T\0T\n")
@@ -258,6 +277,59 @@ def main():
         s.sendall(b"Q\nB\nTT\nT 1.2.3.4\n")
         time.sleep(0.2)
         check(not is_closed(s, 0.3), "a few unrecognised commands do not")
+        s.close()
+
+        print("timing peer lists:")
+        s, reply = hello(A + "4")
+        def count(text):
+            return log_text().count(text)
+        a1, a2, a3, a4 = "10.0.0.1", "10.0.0.2", "10.0.0.3", "fe80::1"
+        s.sendall(("T %s %s\n" % (a1, a2)).encode())
+        time.sleep(0.2)
+        check(count("create record for ip: %s," % a1) == 1, "T creates a record for the first address")
+        check(count("create record for ip: %s," % a2) == 1, "and for the others, which are only watched for Follow_Ups")
+        s.sendall(("T %s %s %s\n" % (a1, a3, a2)).encode())
+        time.sleep(0.2)
+        check(count("create record for ip: %s," % a1) == 1 and count("Keep the clock record for %s." % a1) >= 1 and
+              count("create record for ip: %s," % a3) == 1 and count("create record for ip: %s," % a2) == 1,
+              "a new list with the same first address keeps its record, and a new address gets one")
+        s.sendall(("T %s %s\n" % (a2, a1)).encode())
+        time.sleep(0.2)
+        check(count("create record for ip: %s," % a2) == 1 and count("Delete the clock record for %s." % a1) == 0 and
+              count("Delete the clock record for %s." % a3) == 1,
+              "a new first address that was already listed is kept, as is an old one that is still listed")
+        s.sendall(("T %s\n" % a2).encode())
+        time.sleep(0.2)
+        check(count("Delete the clock record for %s." % a1) == 1, "an address that is no longer listed has its record deleted")
+        s.sendall(("T  %s   %s\n" % (a4, a2)).encode())
+        time.sleep(0.2)
+        check(count("create record for ip: %s," % a4) == 1 and count("Delete the clock record for %s." % a2) == 0,
+              "repeated spaces are tolerated, and an IPv6 address is accepted")
+        s.sendall(("T 0123456789abcdef %s %s\n" % (a1, a3)).encode())
+        time.sleep(0.2)
+        check(count("Monitor clock at %s." % a1) >= 1 and count("create record for ip: %s," % a3) == 2,
+              "a clock id may come first in a T message, and is not taken for an address")
+        s.sendall(("T - %s\n" % a1).encode())
+        time.sleep(0.2)
+        check(count("Delete the clock record for %s." % a3) == 2 and count("create record for ip: 0123456789abcdef") == 0,
+              "\"-\" may stand for an unknown clock id")
+        s.sendall(b"T\n")
+        time.sleep(0.2)
+        check(count("Delete the clock record") == 5 and count("Clear timing peer group.") >= 1,
+              "a bare T clears the group")
+        s.sendall(("T %s\n" % a1).encode())
+        time.sleep(0.2)
+        check(count("create record for ip: %s," % a1) == 3, "and after that the old information is gone")
+        many = " ".join("10.1.%d.%d" % (i // 200, i % 200 + 1) for i in range(100))
+        s.sendall(("T %s\n" % many).encode())
+        time.sleep(0.3)
+        check(count("is too long. Ignoring the excess") >= 1 and daemon.poll() is None,
+              "a list with more addresses than there are clock records is handled")
+        longline = "T " + " ".join("2001:db8::%x" % i for i in range(1, 250))
+        check(len(longline) > 512 and len(longline) < 4000, "(a %d byte line)" % len(longline))
+        s.sendall((longline + "\n").encode())
+        time.sleep(0.3)
+        check(not is_closed(s, 0.3), "a line of that length is accepted")
         s.close()
         s = connect()
         junk = os.urandom(1 << 20)

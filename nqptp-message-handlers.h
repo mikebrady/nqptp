@@ -24,6 +24,16 @@
 #include "nqptp-clock-sources.h"
 #include <sys/types.h>
 
+// Is a PTP message from this record's address acceptable, given the clock identity in its header?
+// If the client said what the clock's identity should be, messages are accepted from the main
+// address regardless, and from the others if they carry that identity or that of the main clock's
+// grandmaster. A message that does not match is logged, once.
+int packet_clock_id_is_acceptable(int client_id, clock_source_private_data *clocks_private,
+                                  int the_clock, uint64_t packet_clock_id, const char *address);
+
+// note, and log once, the first Follow_Up from any address of the client's timing peer group
+void note_follow_up(int client_id, clock_source_private_data *clock_private_info);
+
 void handle_announce(char *buf, ssize_t recv_len, clock_source_private_data *clock_private_info,
                      uint64_t reception_time);
 
