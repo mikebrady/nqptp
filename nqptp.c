@@ -101,7 +101,7 @@ typedef struct {
   void *private_data;
 } timed_task_t;
 
-#define TIMED_TASKS 1
+#define TIMED_TASKS 2
 
 timed_task_t timed_tasks[TIMED_TASKS];
 
@@ -142,6 +142,15 @@ void intHandler(__attribute__((unused)) int k) { termination_signal = SIGINT; }
 
 void termHandler(__attribute__((unused)) int k) { termination_signal = SIGTERM; }
 
+// Set by the --statistics option.
+static int statistics_requested = 0;
+
+// How often the statistics are reported: eight seconds, in nanoseconds.
+#define STATISTICS_INTERVAL 8000000000L
+
+// set once the column headings of the statistics table have been logged
+static int statistics_heading_logged = 0;
+
 int main(int argc, char **argv) {
 #ifdef CONFIG_FOR_OPENBSD
   if (pledge("stdio rpath tmppath inet dns id", NULL) == -1) {
@@ -170,11 +179,16 @@ int main(int argc, char **argv) {
         debug_level = 2;
       } else if (strcmp(argv[i] + 1, "v") == 0) {
         debug_level = 1;
+      } else if (strcmp(argv[i] + 1, "-statistics") == 0) {
+        statistics_requested = 1;
       } else if (strcmp(argv[i] + 1, "h") == 0) {
         fprintf(stdout, "    -V     print version,\n"
                         "    -v     verbose log,\n"
                         "    -vv    more verbose log,\n"
                         "    -vvv   very verbose log,\n"
+                        "    --statistics  every eight seconds, log a table of how many Announce, Sync,\n"
+                        "           Follow_Up, Signaling, Management and other messages\n"
+                        "           arrived from each timing peer,\n"
                         "    -h     this help text.\n");
         exit(EXIT_SUCCESS);
       } else {
@@ -275,6 +289,14 @@ int main(int argc, char **argv) {
   timed_tasks[0].trigger_time = get_time_now() + 100000000; // start after 100 ms
   timed_tasks[0].private_data = NULL; // broadcasting_task walks every client itself
   timed_tasks[0].task = broadcasting_task;
+
+  // the statistics task is not started unless it is wanted -- a trigger time of zero means "off"
+  if (statistics_requested != 0) {
+    uint64_t statistics_task(uint64_t call_time, void *private_data);
+    timed_tasks[1].trigger_time = get_time_now() + STATISTICS_INTERVAL;
+    timed_tasks[1].private_data = NULL;
+    timed_tasks[1].task = statistics_task;
+  }
 
   // now, get down to business
   if (sockets_open_stuff.sockets_open > 0) {
@@ -429,6 +451,8 @@ int main(int argc, char **argv) {
                     }
                     int clock_id_is_acceptable = packet_clock_id_is_acceptable(
                         client_id, clocks_private, the_clock, packet_clock_id, sender_string);
+                    count_message(&clocks_private[the_clock], buf[0] & 0xF, clock_id_is_acceptable,
+                                  packet_clock_id, buf, recv_len);
                     if (clock_id_is_acceptable == 0) {
                       // do nothing
                     } else if (clocks_private[the_clock].is_main_address == 0) {
@@ -566,6 +590,78 @@ void send_awakening_announcement_sequence(const uint64_t clock_id, const char *c
       freeaddrinfo(res);
     }
   }
+}
+
+// Report how many Announce, Sync, Follow_Up, Signaling and Management messages have arrived from each address in each
+// client's timing peer group since the last report, and then start counting again.
+// The report is a table with one row per address. The main address is marked with an asterisk
+// in a column of its own, so that the other columns stay aligned.
+// The column headings are logged once, just before the first row.
+// "Other" counts every type of message except Announce, Sync, Follow_Up, Signaling and Management.
+// The Grandmaster, and the Steps to it, are those in the latest Announce from the address. The
+// grandmaster is all zeros, and the steps a hyphen, if no Announce has arrived.
+// A line "--" is logged at the end of each set of statistics, but only if there was something in it.
+// The Clock ID is the identity in the latest message received from the address, which is all zeros
+// if no message has arrived from it.
+// This runs in the same thread as the message handling, so the counts need no locking.
+// An address that sent nothing is reported too, with zero counts. An address that is not relevant
+// to the client -- see clock_id_is_relevant() -- is not reported, and its counts are discarded.
+uint64_t statistics_task(uint64_t call_time, __attribute__((unused)) void *private_data) {
+  int rows_logged = 0;
+  int client_id;
+  for (client_id = 0; client_id < MAX_CLIENTS; client_id++) {
+    if (client_is_in_use(client_id) != 0) {
+      clock_source_private_data *clocks_private = clients[client_id].clocks_private;
+      int i;
+      for (i = 0; i < MAX_CLOCKS; i++) {
+        clock_source_private_data *record = &clocks_private[i];
+        // an address that is not relevant to the client is not reported
+        if (((record->flags & (1 << clock_is_in_use)) != 0) &&
+            (clock_id_is_relevant(clocks_private, record, record->last_packet_clock_id) != 0)) {
+          // the clock identity in the latest message from the address -- all zeros if none yet
+          char clock_text[32];
+          snprintf(clock_text, sizeof(clock_text), "%016" PRIx64, record->last_packet_clock_id);
+          // the grandmaster named in the latest Announce from the address -- all zeros if none yet
+          char grandmaster_text[32];
+          snprintf(grandmaster_text, sizeof(grandmaster_text), "%016" PRIx64,
+                   record->last_grandmaster_id);
+          char steps_text[16] = "-";
+          if (record->last_steps_removed_valid != 0)
+            snprintf(steps_text, sizeof(steps_text), "%u", (unsigned int)record->last_steps_removed);
+          rows_logged++;
+          if (statistics_heading_logged == 0) {
+            statistics_heading_logged = 1;
+            inform("%-16s  %-16s  %5s  %-4s  %-45s  %8s  %8s  %8s  %10s  %10s  %8s", "Clock ID",
+                   "Grandmaster", "Steps", "Main", "Address", "Announce", "Sync", "FollowUp",
+                   "Signaling", "Management", "Other");
+          }
+          inform("%-16s  %-16s  %5s  %-4s  %-45s  %8" PRIu32 "  %8" PRIu32 "  %8" PRIu32 "  %10" PRIu32
+                 "  %10" PRIu32 "  %8" PRIu32,
+                 clock_text, grandmaster_text, steps_text, record->is_main_address != 0 ? "*" : "",
+                 record->ip, record->announces_received, record->syncs_received,
+                 record->follow_ups_received, record->signalings_received,
+                 record->managements_received, record->others_received);
+          record->announces_received = 0;
+          record->syncs_received = 0;
+          record->follow_ups_received = 0;
+          record->signalings_received = 0;
+          record->managements_received = 0;
+          record->others_received = 0;
+        } else {
+          // an address that is not reported has nothing kept
+          record->announces_received = 0;
+          record->syncs_received = 0;
+          record->follow_ups_received = 0;
+          record->signalings_received = 0;
+          record->managements_received = 0;
+          record->others_received = 0;
+        }
+      }
+    }
+  }
+  if (rows_logged != 0)
+    inform("--"); // a dividing line, to mark the end of this set of statistics
+  return call_time + STATISTICS_INTERVAL;
 }
 
 uint64_t broadcasting_task(uint64_t call_time, __attribute__((unused)) void *private_data) {

@@ -47,6 +47,12 @@ m4/lt~obsolete.m4
 # (which is called by configure script))
 Makefile
 
+# Patch files
+/*.patch
+
+# Log files
+/*.log
+
 # Object files
 /*.o
 

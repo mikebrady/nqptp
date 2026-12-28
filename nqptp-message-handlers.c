@@ -226,52 +226,125 @@ void process_client_command(int client_id, char *args, uint64_t reception_time) 
   }
 }
 
-int packet_clock_id_is_acceptable(int client_id, clock_source_private_data *clocks_private,
-                                  int the_clock, uint64_t packet_clock_id, const char *address) {
+// Is an address relevant to a client? The main address always is. Another address is relevant if
+// a message from it carries the identity of the main clock or of the main clock's grandmaster,
+// so that every address of the main clock, and every address of its grandmaster if that is a
+// different clock, is relevant. Nothing else is. The main clock's identity is what the client said
+// it should be, if it did, and what the messages from the main address actually carry.
+// If nothing is known yet about the main clock, or nothing has been heard from the address
+// (an identity of zero), the address is taken to be relevant for the time being.
+int clock_id_is_relevant(clock_source_private_data *clocks_private,
+                         const clock_source_private_data *record, uint64_t id) {
   int response = 1;
-  clock_source_private_data *record = &clocks_private[the_clock];
-  if (record->has_expected_clock_id != 0) {
-    int matches = (packet_clock_id == record->expected_clock_id) ? 1 : 0;
-    if ((matches == 0) && (record->is_main_address == 0)) {
-      // another address: it is okay if the message is from the grandmaster of the main clock
-      uint64_t grandmaster = 0;
-      int c;
-      for (c = 0; (grandmaster == 0) && (c < MAX_CLOCKS); c++)
-        if (((clocks_private[c].flags & (1 << clock_is_in_use)) != 0) &&
-            (clocks_private[c].is_main_address != 0))
-          grandmaster = clocks_private[c].grandmasterIdentity;
-      matches = ((grandmaster != 0) && (packet_clock_id == grandmaster)) ? 1 : 0;
+  if ((record->is_main_address == 0) && (id != 0)) {
+    const clock_source_private_data *main_record = NULL;
+    int c;
+    for (c = 0; c < MAX_CLOCKS; c++)
+      if (((clocks_private[c].flags & (1 << clock_is_in_use)) != 0) &&
+          (clocks_private[c].is_main_address != 0) && (main_record == NULL))
+        main_record = &clocks_private[c];
+    uint64_t known[5] = {0, 0, 0, 0, 0}; // zero means "not known"
+    known[0] = record->has_expected_clock_id != 0 ? record->expected_clock_id : 0;
+    if (main_record != NULL) {
+      known[1] = main_record->last_packet_clock_id;
+      known[2] = main_record->clock_id;
+      known[3] = main_record->grandmasterIdentity;
+      known[4] = main_record->last_grandmaster_id;
     }
-    if (matches != 0) {
-      record->mismatch_reported = 0; // so a later mismatch will be reported
-    } else {
-      if (record->is_main_address == 0)
-        response = 0;
-      if (record->mismatch_reported == 0) {
-        record->mismatch_reported = 1;
-        if (response == 0)
-          debug(1,
-                "Ignoring PTP messages from %s for client \"%s\": the clock identity is %" PRIx64
-                ", which is neither the expected %" PRIx64 " nor its grandmaster.",
-                address, get_client_name(client_id), packet_clock_id, record->expected_clock_id);
-        else
-          debug(1,
-                "The clock identity of PTP messages from the main address %s for client \"%s\" is "
-                "%" PRIx64 ", not the expected %" PRIx64 ". They are not ignored.",
-                address, get_client_name(client_id), packet_clock_id, record->expected_clock_id);
+    int anything_known = 0;
+    int matches = 0;
+    int k;
+    for (k = 0; k < 5; k++) {
+      if (known[k] != 0) {
+        anything_known = 1;
+        if (known[k] == id)
+          matches = 1;
       }
     }
+    response = ((anything_known == 0) || (matches != 0)) ? 1 : 0;
   }
   return response;
 }
 
+// Decide whether to act on a message, given the clock identity in it. Messages from the main
+// address are always acted on, though a difference from the identity the client expected is logged.
+// Messages from another address are acted on only if the address is relevant (see above).
+int packet_clock_id_is_acceptable(int client_id, clock_source_private_data *clocks_private,
+                                  int the_clock, uint64_t packet_clock_id, const char *address) {
+  int response = 1;
+  clock_source_private_data *record = &clocks_private[the_clock];
+  if (record->is_main_address == 0) {
+    response = clock_id_is_relevant(clocks_private, record, packet_clock_id);
+    if (response != 0) {
+      record->mismatch_reported = 0; // so a later mismatch will be reported
+    } else if (record->mismatch_reported == 0) {
+      record->mismatch_reported = 1;
+      debug(1, "dropping %s/%016" PRIx64 " for %s", address, packet_clock_id,
+            get_client_name(client_id));
+    }
+  } else if ((record->has_expected_clock_id != 0) &&
+             (packet_clock_id != record->expected_clock_id)) {
+    if (record->mismatch_reported == 0) {
+      record->mismatch_reported = 1;
+      debug(1,
+            "The clock identity of PTP messages from the main address %s for client \"%s\" is "
+            "%" PRIx64 ", not the expected %" PRIx64 ". They are not ignored.",
+            address, get_client_name(client_id), packet_clock_id, record->expected_clock_id);
+    }
+  } else {
+    record->mismatch_reported = 0; // so a later mismatch will be reported
+  }
+  return response;
+}
+
+void count_message(clock_source_private_data *clock_private_info, int message_type, int accepted,
+                   uint64_t packet_clock_id, const char *buf, ssize_t recv_len) {
+  clock_private_info->last_packet_clock_id = packet_clock_id;
+  if ((message_type == Announce) && ((size_t)recv_len >= sizeof(struct ptp_announce_message))) {
+    const struct ptp_announce_message *msg = (const struct ptp_announce_message *)buf;
+    clock_private_info->last_grandmaster_id =
+        (((uint64_t)nctohl(&msg->announce.grandmasterIdentity[0])) << 32) +
+        nctohl(&msg->announce.grandmasterIdentity[4]);
+    clock_private_info->last_steps_removed = ntohs(msg->announce.stepsRemoved);
+    clock_private_info->last_steps_removed_valid = 1;
+  }
+  if (accepted != 0) {
+    if (message_type == Announce)
+      clock_private_info->announces_received++;
+    else if (message_type == Sync)
+      clock_private_info->syncs_received++;
+    else if (message_type == Follow_Up)
+      clock_private_info->follow_ups_received++;
+    else if (message_type == Signaling)
+      clock_private_info->signalings_received++;
+    else if (message_type == Management)
+      clock_private_info->managements_received++;
+    else
+      clock_private_info->others_received++;
+  }
+}
+
+// Log the first Follow_Up from each address, once. The first Follow_Up from any address of a client
+// is logged in the original form, and it also stops the wake-up of a silent clock.
 void note_follow_up(int client_id, clock_source_private_data *clock_private_info) {
   client_record *client = &clients[client_id];
-  if (client->first_follow_up_seen == 0) {
-    client->first_follow_up_seen = 1;
-    debug(1, "First Follow_Up for client \"%s\" is from %s (%s).", get_client_name(client_id),
-          clock_private_info->ip,
-          clock_private_info->is_main_address != 0 ? "the main address" : "another address");
+  if (clock_private_info->first_follow_up_logged == 0) {
+    clock_private_info->first_follow_up_logged = 1;
+    double seconds_since_monitoring_began =
+        1.0 * (get_time_now() - clock_private_info->monitoring_start_time) / 1000000000;
+    if (client->first_follow_up_seen == 0) {
+      client->first_follow_up_seen = 1;
+      debug(1,
+            "First Follow_Up for client \"%s\" is from %s (%s), %.3f seconds after monitoring began.",
+            get_client_name(client_id), clock_private_info->ip,
+            clock_private_info->is_main_address != 0 ? "the main address" : "another address",
+            seconds_since_monitoring_began);
+    } else {
+      debug(1, "First Follow_Up from %s (%s) for client \"%s\", %.3f seconds after monitoring began.",
+            clock_private_info->ip,
+            clock_private_info->is_main_address != 0 ? "the main address" : "another address",
+            get_client_name(client_id), seconds_since_monitoring_began);
+    }
   }
 }
 
@@ -321,14 +394,6 @@ void handle_announce(char *buf, ssize_t recv_len, clock_source_private_data *clo
     clock_private_info->grandmasterPriority2 = msg->announce.grandmasterPriority2;
     clock_private_info->stepsRemoved = stepsRemoved;
     clock_private_info->clock_port_number = sourcePortID;
-
-    if (clock_private_info->reported_grandmaster != grandmaster_clock_id) {
-      clock_private_info->reported_grandmaster = grandmaster_clock_id;
-      debug(1, "The grandmaster of clock %" PRIx64 " at %s is %" PRIx64 " (%s).",
-            clock_private_info->clock_id, clock_private_info->ip, grandmaster_clock_id,
-            grandmaster_clock_id == clock_private_info->clock_id ? "the clock itself"
-                                                                 : "another clock");
-    }
 
     // Don't send the first Announce here, straight away -- the clock may already be sending Sync
     // messages, in which case it doesn't need to be woken up. If it really is silent, the

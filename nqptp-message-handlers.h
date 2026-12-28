@@ -28,8 +28,19 @@
 // If the client said what the clock's identity should be, messages are accepted from the main
 // address regardless, and from the others if they carry that identity or that of the main clock's
 // grandmaster. A message that does not match is logged, once.
+int clock_id_is_relevant(clock_source_private_data *clocks_private,
+                         const clock_source_private_data *record, uint64_t id);
 int packet_clock_id_is_acceptable(int client_id, clock_source_private_data *clocks_private,
                                   int the_clock, uint64_t packet_clock_id, const char *address);
+
+// Count a received message, for the statistics. Announce, Sync, Follow_Up, Signaling and Management
+// messages are counted separately, and messages of any other type are counted together. The clock
+// identity in the message, and the grandmaster identity and steps removed if it is an Announce, are
+// remembered, whether or not the message is ignored.
+// "accepted" is zero if the message is being ignored because of its clock identity, in which case it
+// is not counted.
+void count_message(clock_source_private_data *clock_private_info, int message_type, int accepted,
+                   uint64_t packet_clock_id, const char *buf, ssize_t recv_len);
 
 // note, and log once, the first Follow_Up from any address of the client's timing peer group
 void note_follow_up(int client_id, clock_source_private_data *clock_private_info);

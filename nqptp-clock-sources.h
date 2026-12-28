@@ -55,7 +55,6 @@ typedef struct {
   uint16_t grandmasterVariance;
   uint8_t grandmasterPriority2;
   uint64_t grandmasterIdentity;
-  uint64_t reported_grandmaster; // the grandmaster that was last logged
   uint16_t stepsRemoved;
   int64_t grandmasterChangeOffset;
   int identical_previous_preciseOriginTimestamp_count;
@@ -64,6 +63,20 @@ typedef struct {
   int mismatch_reported;       // set when a message with a different clock identity has been logged
   int is_main_address; // 1 for the first address in the timing peer list, the one used for timing;
                        // 0 for the others, which are only watched for Follow_Up messages
+
+  // counts of the messages received since the last statistics report, for --statistics
+  uint64_t last_packet_clock_id; // the clock identity in the latest message from this address
+  uint64_t last_grandmaster_id;  // the grandmaster identity in the latest Announce from this address
+  int last_steps_removed_valid;  // set when an Announce has been received from this address
+  uint16_t last_steps_removed;   // the steps removed in the latest Announce from this address
+  uint32_t signalings_received;
+  uint32_t managements_received;
+  uint32_t others_received; // messages of any type other than Announce, Sync, Follow_Up, Signaling and Management
+  uint32_t announces_received;
+  uint32_t syncs_received;
+  uint32_t follow_ups_received;
+  uint64_t monitoring_start_time; // when monitoring of this address began
+  int first_follow_up_logged; // set when the first Follow_Up from this address has been logged
 
 } clock_source_private_data;
 

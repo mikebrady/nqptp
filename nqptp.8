@@ -5,6 +5,7 @@ nqptp \- Not Quite PTP: PTP-based timing daemon for Apple AirPlay 2
 .B nqptp
 .RB [ \-V ]
 .RB [ \-v | \-vv | \-vvv ]
+.RB [ \-\-statistics ]
 .RB [ \-h ]
 .SH DESCRIPTION
 .B nqptp
@@ -43,6 +44,16 @@ selection and timing computations is included.
 .B \-vvv
 Enable very verbose logging. Full diagnostic output, including
 low-level PTP message handling. Intended for debugging only.
+.TP
+.B \-\-statistics
+Every eight seconds, log a table of how many Announce, Sync, Follow_Up, Signaling and Management messages, and
+messages of all other types together, have
+arrived from each address in each client's timing peer group, including
+addresses from which nothing has arrived. Only the main clock's addresses, and those of its
+grandmaster if that is a different clock, are reported: messages from an address that carries
+neither identity are discarded. Each row also shows the grandmaster and the number of steps
+from it, as given in the latest Announce from the address. The counts start again after each report.
+The report, and the line "--" at the end of it, are logged whatever the verbosity.
 .TP
 .B \-h
 Print a brief help summary and exit.
