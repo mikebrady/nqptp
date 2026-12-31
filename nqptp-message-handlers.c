@@ -108,6 +108,7 @@ void process_client_command(int client_id, char *args, uint64_t reception_time) 
       client->clock_validity_expiration_time = 0;
     } else if ((strcmp(command, "E") == 0) && (ip_list == NULL)) {
       debug(2, "Stop");
+      debug(1, "An 'E' command was received.");
       if (client->clock_is_active) {
         debug(2, "reset clock_validity_expiration_time to 2.25 seconds in the future.");
         client->clock_validity_expiration_time =
@@ -226,6 +227,31 @@ void process_client_command(int client_id, char *args, uint64_t reception_time) 
   }
 }
 
+clock_source_private_data *find_main_record(clock_source_private_data *clocks_private) {
+  clock_source_private_data *main_record = NULL;
+  int c;
+  for (c = 0; c < MAX_CLOCKS; c++)
+    if (((clocks_private[c].flags & (1 << clock_is_in_use)) != 0) &&
+        (clocks_private[c].is_main_address != 0) && (main_record == NULL))
+      main_record = &clocks_private[c];
+  return main_record;
+}
+
+int is_timed_address(clock_source_private_data *clocks_private,
+                     const clock_source_private_data *record, uint64_t packet_clock_id) {
+  int response = 0;
+  const clock_source_private_data *main_record = find_main_record(clocks_private);
+  if (main_record != NULL) {
+    if (record->is_main_address != 0)
+      response = 1;
+    else if ((packet_clock_id != 0) &&
+             ((packet_clock_id == main_record->clock_id) ||
+              (packet_clock_id == main_record->grandmasterIdentity)))
+      response = 1;
+  }
+  return response;
+}
+
 // Is an address relevant to a client? The main address always is. Another address is relevant if
 // a message from it carries the identity of the main clock or of the main clock's grandmaster,
 // so that every address of the main clock, and every address of its grandmaster if that is a
@@ -237,12 +263,7 @@ int clock_id_is_relevant(clock_source_private_data *clocks_private,
                          const clock_source_private_data *record, uint64_t id) {
   int response = 1;
   if ((record->is_main_address == 0) && (id != 0)) {
-    const clock_source_private_data *main_record = NULL;
-    int c;
-    for (c = 0; c < MAX_CLOCKS; c++)
-      if (((clocks_private[c].flags & (1 << clock_is_in_use)) != 0) &&
-          (clocks_private[c].is_main_address != 0) && (main_record == NULL))
-        main_record = &clocks_private[c];
+    const clock_source_private_data *main_record = find_main_record(clocks_private);
     uint64_t known[5] = {0, 0, 0, 0, 0}; // zero means "not known"
     known[0] = record->has_expected_clock_id != 0 ? record->expected_clock_id : 0;
     if (main_record != NULL) {
@@ -279,7 +300,7 @@ int packet_clock_id_is_acceptable(int client_id, clock_source_private_data *cloc
       record->mismatch_reported = 0; // so a later mismatch will be reported
     } else if (record->mismatch_reported == 0) {
       record->mismatch_reported = 1;
-      debug(1, "dropping %s/%016" PRIx64 " for %s", address, packet_clock_id,
+      debug(3, "dropping %s/%016" PRIx64 " for %s", address, packet_clock_id,
             get_client_name(client_id));
     }
   } else if ((record->has_expected_clock_id != 0) &&
@@ -368,8 +389,10 @@ void handle_announce(char *buf, ssize_t recv_len, clock_source_private_data *clo
     debug(2, "announcement seen from %" PRIx64 " at %s.", clock_private_info->clock_id,
           clock_private_info->ip);
 
-    if (clock_private_info->announcements_without_followups <
-        ANNOUNCEMENTS_BEFORE_WAKEUP + 2) // don't keep going forever
+    // only the main address is ever woken up, so only it counts Announces without Follow_Ups
+    if ((clock_private_info->is_main_address != 0) &&
+        (clock_private_info->announcements_without_followups <
+         ANNOUNCEMENTS_BEFORE_WAKEUP + 2)) // don't keep going forever
       // a value of ANNOUNCEMENTS_BEFORE_WAKEUP + 1 means it's parked --
       // it has seen enough Announces, poked the clock and doesn't want to do any more.
       clock_private_info->announcements_without_followups++;
@@ -448,6 +471,42 @@ void handle_sync(char *buf, ssize_t recv_len, clock_source_private_data *clock_p
   }
 }
 
+// A grandmaster clock that has slowed or stopped is detected from the Follow_Ups themselves.
+// The offset (the grandmaster's time less ours) changes by (rate - 1) times the elapsed time, so
+// over a window of CLOCK_SLOWED_WINDOW the grandmaster's clock has advanced by only a fraction
+// of the elapsed time if it has slowed, and by none of it if it has stopped.
+// The limit is far beyond the jitter seen at the end of a window, which is no more than a
+// fraction of a second, and far beyond any crystal's error.
+// An offset that changed by more than the elapsed time is a different clock, not a slow one.
+// Returns 1 and sets *rate (grandmaster seconds per local second) if the clock has slowed.
+#define CLOCK_SLOWED_WINDOW 4000000000L // nanoseconds
+#define CLOCK_SLOWED_LIMIT 0.80         // slower than this is "slowed"
+#define CLOCK_SLOWED_FLOOR -0.1         // lower than this is a different clock
+int clock_has_slowed(clock_source_private_data *record, uint64_t reception_time, uint64_t offset,
+                     double *rate) {
+  int response = 0;
+  if ((record->slow_ref_valid == 0) || (record->slow_ref_grandmaster != record->grandmasterIdentity)) {
+    record->slow_ref_valid = 1;
+    record->slow_ref_grandmaster = record->grandmasterIdentity;
+    record->slow_ref_time = reception_time;
+    record->slow_ref_offset = (int64_t)offset;
+  } else {
+    int64_t elapsed = (int64_t)(reception_time - record->slow_ref_time);
+    if (elapsed >= CLOCK_SLOWED_WINDOW) {
+      double ratio = 1.0 + (double)((int64_t)offset - record->slow_ref_offset) / (double)elapsed;
+      // a window much longer than expected means the Follow_Ups stopped for a while, so no judgement
+      if ((elapsed <= 3 * CLOCK_SLOWED_WINDOW) && (ratio >= CLOCK_SLOWED_FLOOR) &&
+          (ratio < CLOCK_SLOWED_LIMIT)) {
+        *rate = ratio;
+        response = 1;
+      }
+      record->slow_ref_time = reception_time;
+      record->slow_ref_offset = (int64_t)offset;
+    }
+  }
+  return response;
+}
+
 void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *clock_private_info,
                       int client_id, uint64_t reception_time) {
   // The same Follow_Up on the wire is offered to every client that has this
@@ -488,6 +547,7 @@ void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *cl
           wait_limit = wait_limit * 1000000000;
           // only try to restart a grandmaster clock on the clock itself.
           if ((duration_of_mastership <= wait_limit) &&
+              (clock_private_info->is_main_address != 0) &&
               (clock_private_info->clock_id == clock_private_info->grandmasterIdentity)) {
             debug(2,
                   "Attempt to start a stopped clock %" PRIx64 ", at follow_up_number %u at IP %s.",
@@ -523,6 +583,7 @@ void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *cl
       // correction_field);
 
       correction_field = correction_field / 65536; // might be signed
+      clock_private_info->last_correction_field = correction_field;
       uint64_t correctedPreciseOriginTimestamp = preciseOriginTimestamp + correction_field;
       
       preciseOriginTimestamp = correctedPreciseOriginTimestamp;
@@ -537,6 +598,27 @@ void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *cl
       debug(2, "FOLLOWUP from %" PRIx64 ", %s.", clock_private_info->clock_id,
             &clock_private_info->ip);
       uint64_t offset = correctedPreciseOriginTimestamp - reception_time;
+      if (clock_private_info->is_main_address != 0) {
+        if ((clock_private_info->follow_ups_missing != 0) &&
+            (clock_private_info->previous_follow_up_reception_time != 0)) {
+          debug(1, "Follow_Ups from %s are back.", clock_private_info->ip);
+          debug(1, "There were none for %.3f seconds.",
+                1e-9 * (double)(reception_time - clock_private_info->previous_follow_up_reception_time));
+          clock_private_info->follow_ups_missing = 0;
+        }
+        // this only logs: nothing is done about a slowed or stopped clock
+        double slowed_rate = 0.0;
+        if (clock_has_slowed(clock_private_info, reception_time, offset, &slowed_rate) != 0) {
+          debug(1, "The clock at %s has slowed or stopped.", clock_private_info->ip);
+          debug(1, "It advanced %.3f seconds in each second of ours.", slowed_rate);
+          debug(1, client->clock_is_active != 0 ? "The client is active." : "The client is not active.");
+          clock_private_info->slow_reported = 1;
+        } else if ((clock_private_info->slow_reported != 0) &&
+                   (clock_private_info->slow_ref_time == reception_time)) {
+          debug(1, "The clock at %s is running at normal speed again.", clock_private_info->ip);
+          clock_private_info->slow_reported = 0;
+        }
+      }
 
       int64_t jitter = 0;
 
@@ -567,6 +649,20 @@ void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *cl
           // debug(1, "difference in reception times: %" PRId64 ", %.3f sec.", difference_in_reception_times, difference_in_reception_times * 1e-9);
           int64_t new_to_old_clock_offset = clock_private_info->previous_preciseOriginTimestamp - (preciseOriginTimestamp - difference_in_reception_times);
           clock_private_info->grandmasterChangeOffset = alternative_new_to_old_clock_offset;
+          clock_private_info->last_grandmaster_jump = -alternative_new_to_old_clock_offset;
+          clock_private_info->last_grandmaster_jump_valid = 1;
+          clock_private_info->last_grandmaster_jump_interval = (int64_t)difference_in_reception_times;
+          clock_private_info->tlv_log_pending = 3;
+          // logged as a table row; the header is logged once, before the first row
+          static int grandmaster_change_header_logged = 0;
+          if (grandmaster_change_header_logged == 0) {
+            debug(3, "Grandmaster change: Clock ID         Old Grandmaster  New Grandmaster  Offset Change (s)  Address");
+            grandmaster_change_header_logged = 1;
+          }
+          debug(3, "Grandmaster change: %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %17.6f  %s",
+                clock_private_info->clock_id, clock_private_info->previous_offset_grandmaster,
+                clock_private_info->grandmasterIdentity,
+                1e-9 * clock_private_info->last_grandmaster_jump, clock_private_info->ip);
           debug(2, "new_to_old offset is %" PRId64 " ns, %.6f sec.", clock_private_info->grandmasterChangeOffset, clock_private_info->grandmasterChangeOffset * 1E-9);
           debug(2, "alternative-to-standard difference is %" PRId64 " ns, %.6f sec.", alternative_new_to_old_clock_offset - new_to_old_clock_offset, (alternative_new_to_old_clock_offset - new_to_old_clock_offset) * 1E-9);
           
@@ -598,6 +694,9 @@ void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *cl
         if (clock_private_info->previous_offset_time != 0) {
           time_since_previous_offset = reception_time - clock_private_info->previous_offset_time;
           jitter = offset - clock_private_info->previous_offset;
+          int64_t absolute_jitter = (jitter < 0) ? -jitter : jitter;
+          clock_private_info->jitter_estimate +=
+              (absolute_jitter - clock_private_info->jitter_estimate) / 16;
         }
 
         // We take any positive or a limited negative jitter as a sync event in
@@ -671,22 +770,28 @@ void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *cl
               client->clock_is_active != 0 ? ". " : "*.", correction_field,
               0.000001 * time_since_previous_offset, ntohs(msg->header.sequenceId),
               clock_private_info->follow_up_number, clock_private_info->ip);
-        if (client->clock_is_active) {
-          update_master_clock_info(client_id, clock_private_info->grandmasterIdentity,
-                                   (const char *)&clock_private_info->ip, reception_time,
-                                   smoothed_offset,
-                                   clock_private_info->grandmasterChangeOffset,
-                                   clock_private_info->mastership_start_time);
-        } else {
-          // this client's SMI may have obsolete stuff in it
-          update_master_clock_info(client_id, 0, NULL, 0, 0, 0, 0);
+        // Only the main address provides timing information. Any other address is just timed, so
+        // that the timing can be compared with the main address's.
+        if (clock_private_info->is_main_address != 0) {
+          if (client->clock_is_active) {
+            update_master_clock_info(client_id, clock_private_info->grandmasterIdentity,
+                                     (const char *)&clock_private_info->ip, reception_time,
+                                     smoothed_offset,
+                                     clock_private_info->grandmasterChangeOffset,
+                                     clock_private_info->mastership_start_time);
+          } else {
+            // this client's SMI may have obsolete stuff in it
+            update_master_clock_info(client_id, 0, NULL, 0, 0, 0, 0);
+          }
         }
 
         clock_private_info->previous_offset = smoothed_offset;
         clock_private_info->previous_offset_time = reception_time;
 
       } else {
-        client->reset_clock_smoothing = 0;
+        // the main address clears the request; any other address leaves it for the main address
+        if (clock_private_info->is_main_address != 0)
+          client->reset_clock_smoothing = 0;
         clock_private_info->mastership_start_time = 0;
         clock_private_info->previous_offset = 0;
         clock_private_info->previous_offset_time =
@@ -768,6 +873,89 @@ void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *cl
                   ", Offset: %016" PRIx64 ", Universal Offset: %016" PRIx64 ", packet length: %zd.",
                   clock_private_info->clock_id, last_tlv_clock, hex_string(lastGmPhaseChange, 12),
                   preciseOriginTimestamp, lpt, offset, huh, recv_len);
+
+            // Log the TLV when it is first seen, whenever the time base indicator changes, and for
+            // the first few after the grandmaster changes, with the change in the offset that was
+            // measured when the grandmaster last changed, for comparison. (The phase change itself
+            // is not what triggers logging, in case a sender puts something that always changes in
+            // it.) The phase change is a signed 96-bit number of nanoseconds scaled by 2^16, shown
+            // here in seconds.
+            if ((clock_private_info->tlv_seen == 0) ||
+                (clock_private_info->last_gm_time_base_indicator != gmTimeBaseIndicator) ||
+                (clock_private_info->tlv_log_pending > 0)) {
+              int first_after_change = (clock_private_info->tlv_log_pending == 3);
+              if (clock_private_info->tlv_log_pending > 0)
+                clock_private_info->tlv_log_pending--;
+              int32_t phase_high = (int32_t)(((uint32_t)lastGmPhaseChange[0] << 24) |
+                                             ((uint32_t)lastGmPhaseChange[1] << 16) |
+                                             ((uint32_t)lastGmPhaseChange[2] << 8) |
+                                             (uint32_t)lastGmPhaseChange[3]);
+              double phase_seconds =
+                  ((double)phase_high * 18446744073709551616.0 + (double)lpt) / 65536.0 * 1e-9;
+              if ((first_after_change != 0) && (clock_private_info->is_main_address != 0) &&
+                  (clock_private_info->last_grandmaster_jump_valid != 0)) {
+                // compare what we measured with what the sender says, one short sentence per line
+                double measured = 1e-9 * clock_private_info->last_grandmaster_jump;
+                double interval = 1e-9 * clock_private_info->last_grandmaster_jump_interval;
+                debug(3, "The grandmaster changed at %s.", clock_private_info->ip);
+                debug(3, "We measured the difference in the clocks as %.6f s.", measured);
+                if (phase_seconds == 0.0) {
+                  debug(3, "The sender gave no phase change.");
+                } else {
+                  double divergence = measured - phase_seconds;
+                  debug(3, "The sender gave a phase change of %.6f s.", phase_seconds);
+                  debug(3, "The two differ by %.6f s.", divergence);
+                  if (divergence >= -0.25 && divergence <= 0.25)
+                    debug(3, "That is close.");
+                  else
+                    debug(3, "That is not close.");
+                }
+                // the rate fields cannot give the difference, but they limit how far the clocks
+                // can drift apart between the two samples that we used
+                double rate_ppm = 1e6 * (double)(int32_t)cumulativeScaledRateOffset / 2199023255552.0;
+                double freq_ppm = 1e6 * (double)(int32_t)scaledLastGmFreqChange / 2199023255552.0;
+                double ppm = (rate_ppm < 0 ? -rate_ppm : rate_ppm);
+                if (freq_ppm > ppm)
+                  ppm = freq_ppm;
+                if (-freq_ppm > ppm)
+                  ppm = -freq_ppm;
+                if (ppm == 0.0) {
+                  debug(3, "The sender gave no rate information.");
+                } else {
+                  debug(3, "Our two samples were %.3f s apart.", interval);
+                  debug(3, "At the sender's rates, the clocks could drift %.1f microseconds in that time.",
+                        ppm * interval);
+                }
+              }
+              int nothing_there = (gmTimeBaseIndicator == 0) && (scaledLastGmFreqChange == 0) &&
+                                  (cumulativeScaledRateOffset == 0);
+              for (int i = 0; i < 12; i++)
+                nothing_there = nothing_there && (lastGmPhaseChange[i] == 0);
+              if (nothing_there != 0) {
+                // say so once at first sight and once after a grandmaster change, not every time
+                if ((clock_private_info->tlv_seen == 0) || (first_after_change != 0))
+                  debug(3, "Follow_Up TLV: nothing of interest from %s, grandmaster %" PRIx64
+                           " -- all its fields are zero.",
+                        clock_private_info->ip, clock_private_info->grandmasterIdentity);
+              } else {
+              char jump_text[32] = "-";
+              if (clock_private_info->last_grandmaster_jump_valid != 0)
+                snprintf(jump_text, sizeof(jump_text), "%.6f",
+                         1e-9 * clock_private_info->last_grandmaster_jump);
+              static int tlv_header_logged = 0;
+              if (tlv_header_logged == 0) {
+                debug(3, "Follow_Up TLV: Grandmaster      Time Base  Phase Change (s)   Freq Change   Rate Offset GM Jump (s)  Seen   Address");
+                tlv_header_logged = 1;
+              }
+              debug(3, "Follow_Up TLV: %016" PRIx64 " %9u %17.6f   0x%08x    0x%08x %12s  %-6s %s",
+                    clock_private_info->grandmasterIdentity, gmTimeBaseIndicator, phase_seconds,
+                    scaledLastGmFreqChange, cumulativeScaledRateOffset, jump_text,
+                    clock_private_info->tlv_seen == 0 ? "first" : "again", clock_private_info->ip);
+              }
+              clock_private_info->tlv_seen = 1;
+              clock_private_info->last_gm_time_base_indicator = gmTimeBaseIndicator;
+              memcpy(clock_private_info->last_gm_phase_change, lastGmPhaseChange, 12);
+            }
 
             debug(2,
                   "Follow_Up Information TLV -- "

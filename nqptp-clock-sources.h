@@ -65,6 +65,14 @@ typedef struct {
                        // 0 for the others, which are only watched for Follow_Up messages
 
   // counts of the messages received since the last statistics report, for --statistics
+  // reference sample for detecting a grandmaster clock that has slowed or stopped
+  int slow_ref_valid;
+  uint64_t slow_ref_grandmaster, slow_ref_time;
+  int64_t slow_ref_offset;
+  int slow_reported;       // the main address's clock has been logged as slowed or stopped
+  int follow_ups_missing;  // the main address's Follow_Ups have been logged as disappeared
+  int64_t last_correction_field; // the correction field of the latest Follow_Up, in nanoseconds
+  int64_t jitter_estimate;       // a running estimate of the size of the jitter in the offset, in nanoseconds
   uint64_t last_packet_clock_id; // the clock identity in the latest message from this address
   uint64_t last_grandmaster_id;  // the grandmaster identity in the latest Announce from this address
   int last_steps_removed_valid;  // set when an Announce has been received from this address
@@ -75,6 +83,16 @@ typedef struct {
   uint32_t announces_received;
   uint32_t syncs_received;
   uint32_t follow_ups_received;
+  // To find out whether the Follow_Up Information TLV says by how much the time changes when the
+  // grandmaster does, the TLV is logged when it changes, along with the change in the offset that
+  // was actually measured when the grandmaster last changed.
+  int tlv_seen;
+  int tlv_log_pending; // the number of TLVs still to be logged, after the grandmaster changes
+  uint16_t last_gm_time_base_indicator;
+  uint8_t last_gm_phase_change[12];
+  int last_grandmaster_jump_valid;
+  int64_t last_grandmaster_jump; // the offset after, minus the offset before, the grandmaster changed
+  int64_t last_grandmaster_jump_interval; // the time between the samples it was calculated from, in nanoseconds
   uint64_t monitoring_start_time; // when monitoring of this address began
   int first_follow_up_logged; // set when the first Follow_Up from this address has been logged
 

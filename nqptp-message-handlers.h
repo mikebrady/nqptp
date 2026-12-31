@@ -28,6 +28,16 @@
 // If the client said what the clock's identity should be, messages are accepted from the main
 // address regardless, and from the others if they carry that identity or that of the main clock's
 // grandmaster. A message that does not match is logged, once.
+// Find the main address's record, or NULL if there isn't one.
+clock_source_private_data *find_main_record(clock_source_private_data *clocks_private);
+
+// Is this an address that is timed? The main address is, and so is any other address that carries
+// the identity of the main clock or of its grandmaster. Timing an address means processing its
+// Announce, Sync and Follow_Up messages as for the main address, but for the time being, only the
+// main address provides timing information.
+int is_timed_address(clock_source_private_data *clocks_private,
+                     const clock_source_private_data *record, uint64_t packet_clock_id);
+
 int clock_id_is_relevant(clock_source_private_data *clocks_private,
                          const clock_source_private_data *record, uint64_t id);
 int packet_clock_id_is_acceptable(int client_id, clock_source_private_data *clocks_private,
@@ -54,6 +64,12 @@ void handle_sync(char *buf, ssize_t recv_len, clock_source_private_data *clock_p
 void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *clock_private_info,
                       int client_id, uint64_t reception_time);
 
+
+// Has a grandmaster clock slowed or stopped? The offset is checked over windows of four seconds. This
+// returns 1 and the rate (the clock's seconds per second of ours) if the clock advanced by less than 80%
+// of the elapsed time in the latest window, and 0 otherwise.
+int clock_has_slowed(clock_source_private_data *record, uint64_t reception_time, uint64_t offset,
+                     double *rate);
 
 // process a "T", "B", "E" or "P" command (with any arguments) for a client
 void process_client_command(int client_id, char *args, uint64_t reception_time);

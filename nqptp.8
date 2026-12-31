@@ -46,14 +46,18 @@ Enable very verbose logging. Full diagnostic output, including
 low-level PTP message handling. Intended for debugging only.
 .TP
 .B \-\-statistics
-Every eight seconds, log a table of how many Announce, Sync, Follow_Up, Signaling and Management messages, and
+Every ten seconds, log a table of how many Announce, Sync, Follow_Up, Signaling and Management messages, and
 messages of all other types together, have
 arrived from each address in each client's timing peer group, including
 addresses from which nothing has arrived. Only the main clock's addresses, and those of its
 grandmaster if that is a different clock, are reported: messages from an address that carries
 neither identity are discarded. Each row also shows the grandmaster and the number of steps
-from it, as given in the latest Announce from the address. The counts start again after each report.
-The report, and the line "--" at the end of it, are logged whatever the verbosity.
+from it, as given in the latest Announce from the address. For the main address, and for each address that
+carries the identity of the main clock or of its grandmaster, at debug level 2 (\fB\-vv\fP) and above each row also shows, after a vertical bar, the correction field of its latest Follow_Up, the difference, in microseconds, between its
+smoothed time offset and the main address's, and an estimate of its jitter. Only the main address provides timing. The counts start again after each report.
+If no message at all arrives in an interval, the table is not logged: a line \(lq...\(rq is logged instead (unless no table has yet been logged), and nothing more until a message arrives. The next interval then starts with the first message after the gap.
+The report is logged whatever the verbosity.
+A line "--" separates a table that has more than one row from the tables before and after it, so there is none between tables that each have one row.
 .TP
 .B \-h
 Print a brief help summary and exit.
@@ -80,6 +84,11 @@ or root privileges in order to bind these ports. When running under
 .BR systemd (1),
 the provided unit file grants the necessary capability without
 requiring the daemon to run as root.
+.PP
+At debug level 1,
+.B nqptp
+logs when the grandmaster clock at a client's main address has slowed or stopped (it advanced by less than 80% of the elapsed time over four seconds), when the Follow_Ups from the main address have disappeared (none for two seconds), and when they are back.
+Nothing is done about it.
 .PP
 Only one instance of
 .B nqptp
