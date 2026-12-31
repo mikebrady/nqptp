@@ -507,6 +507,94 @@ int clock_has_slowed(clock_source_private_data *record, uint64_t reception_time,
   return response;
 }
 
+// A Signaling message is not acted on, but its TLVs are logged, at debug level 3, when the first
+// one is seen from an address and whenever its contents change, to see what a sender signals --
+// for example, whether it asks for a message interval to change before it goes quiet.
+// It is a Signaling header, a target port identity (10 bytes) and then TLVs, each of which is
+// a type (2 bytes), a length (2 bytes) and that many bytes. An organization-specific TLV (type 3)
+// begins with a 3-byte organization id and a 3-byte subtype. For IEEE 802.1AS (00-80-C2), the
+// subtypes are 2 (message interval request), 4 (gPTP capable) and 5 (gPTP capable message
+// interval request). The interval fields are as I understand 802.1AS; the data is logged in hex too.
+void handle_signaling(char *buf, ssize_t recv_len, clock_source_private_data *record) {
+  const ssize_t first_tlv = 44;
+  if (recv_len >= first_tlv + 4) {
+    size_t body_length = (size_t)(recv_len - first_tlv);
+    size_t compared = body_length < sizeof(record->last_signaling) ? body_length
+                                                                    : sizeof(record->last_signaling);
+    if ((record->signaling_seen == 0) || (record->last_signaling_length != (int)compared) ||
+        (memcmp(record->last_signaling, buf + first_tlv, compared) != 0)) {
+      record->signaling_seen = 1;
+      record->last_signaling_length = (int)compared;
+      memcpy(record->last_signaling, buf + first_tlv, compared);
+      static int signaling_header_logged = 0;
+      if (signaling_header_logged == 0) {
+        debug(3, "Signaling TLV: Type  Organization  Subtype  Length  Data                                                  Address");
+        signaling_header_logged = 1;
+      }
+      size_t position = (size_t)first_tlv;
+      while (position + 4 <= (size_t)recv_len) {
+        const uint8_t *tlv = (const uint8_t *)buf + position;
+        unsigned int tlv_type = ((unsigned int)tlv[0] << 8) | tlv[1];
+        size_t tlv_length = ((size_t)tlv[2] << 8) | tlv[3];
+        size_t available = (size_t)recv_len - position - 4;
+        size_t value_length = tlv_length < available ? tlv_length : available;
+        char organization_text[16] = "-";
+        char subtype_text[16] = "-";
+        const uint8_t *data = tlv + 4;
+        size_t data_length = value_length;
+        int organization_is_ieee_802_1as = 0;
+        unsigned int subtype = 0;
+        if ((tlv_type == 3) && (value_length >= 6)) {
+          snprintf(organization_text, sizeof(organization_text), "%02x-%02x-%02x", data[0], data[1],
+                   data[2]);
+          subtype = ((unsigned int)data[3] << 16) | ((unsigned int)data[4] << 8) | data[5];
+          snprintf(subtype_text, sizeof(subtype_text), "%u", subtype);
+          organization_is_ieee_802_1as = (data[0] == 0x00) && (data[1] == 0x80) && (data[2] == 0xC2);
+          data = data + 6;
+          data_length = value_length - 6;
+        }
+        debug(3, "Signaling TLV: 0x%04x %-12s %7s %7zu  %-52s  %s", tlv_type, organization_text,
+              subtype_text, tlv_length, hex_string((void *)data, data_length),
+              record->ip);
+        if ((organization_is_ieee_802_1as != 0) && (data_length >= 4)) {
+          if (subtype == 2) {
+            debug(3, "Message interval request: link delay %d, time sync %d, announce %d (127 means stop sending).",
+                  (int)(int8_t)data[0], (int)(int8_t)data[1], (int)(int8_t)data[2]);
+            // At the main address, this has been seen about a second and a half before a grandmaster
+            // change, so it is logged at level 1. The time sync interval is a power of two seconds.
+            if (record->is_main_address != 0) {
+              int sync_interval = (int)(int8_t)data[1];
+              if (sync_interval == 127) {
+                debug(1, "Signaling from %s asks for Sync messages to stop.", record->ip);
+              } else if (sync_interval == 126) {
+                debug(1, "Signaling from %s asks for the initial Sync interval.", record->ip);
+              } else if (sync_interval != -128) {
+                double seconds = 1.0;
+                int power = sync_interval;
+                while (power > 0) {
+                  seconds = seconds * 2.0;
+                  power = power - 1;
+                }
+                while (power < 0) {
+                  seconds = seconds / 2.0;
+                  power = power + 1;
+                }
+                debug(1, "Signaling from %s asks for a Sync interval of %.3f seconds.", record->ip,
+                      seconds);
+              }
+            }
+          } else if (subtype == 4)
+            debug(3, "gPTP capable: message interval %d.", (int)(int8_t)data[0]);
+          else if (subtype == 5)
+            debug(3, "gPTP capable message interval request: %d (127 means stop sending).",
+                  (int)(int8_t)data[0]);
+        }
+        position = position + 4 + tlv_length;
+      }
+    }
+  }
+}
+
 void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *clock_private_info,
                       int client_id, uint64_t reception_time) {
   // The same Follow_Up on the wire is offered to every client that has this
@@ -604,6 +692,9 @@ void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *cl
           debug(1, "Follow_Ups from %s are back.", clock_private_info->ip);
           debug(1, "There were none for %.3f seconds.",
                 1e-9 * (double)(reception_time - clock_private_info->previous_follow_up_reception_time));
+          if (clock_private_info->previous_offset != 0)
+            debug(1, "The clock offset changed by %.3f milliseconds in that time.",
+                  1e-6 * (double)((int64_t)(offset - clock_private_info->previous_offset)));
           clock_private_info->follow_ups_missing = 0;
         }
         // this only logs: nothing is done about a slowed or stopped clock
@@ -638,7 +729,9 @@ void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *cl
         if (clock_private_info->previous_offset_grandmaster == 0) {
           debug(2, "grandmaster is %" PRIx64 ".", clock_private_info->grandmasterIdentity);
         } else {
-          debug(2, "grandmaster has changed from %" PRIx64 " to %" PRIx64 ".",
+          // logged at level 1 for the main address, and at level 2 for the others
+          debug(clock_private_info->is_main_address != 0 ? 1 : 2,
+                "The grandmaster has changed from %" PRIx64 " to %" PRIx64 ".",
                 clock_private_info->previous_offset_grandmaster,
                 clock_private_info->grandmasterIdentity);
           // calculate the difference between offsets using the smoothed previous offset

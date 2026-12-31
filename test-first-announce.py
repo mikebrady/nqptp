@@ -46,6 +46,8 @@ ORIGIN_T0 = time.time()
 RUN_T0 = time.time()  # the start of the present case
 ORIGIN_JUMP_AT = None  # if not None, the seconds into the case at which the origin timestamps jump
 ORIGIN_JUMP_NS = 0  # by this many nanoseconds, as when the grandmaster changes
+SIGNALING_TLV = None  # if not None, a function from the time in seconds to the TLV bytes put in Signaling messages
+SIGNALING_NOW = 0.0
 
 def ptp(mtype, length, seq, clock=CLOCK, gm=None, tlv=None):
     h = bytearray(length)
@@ -70,6 +72,9 @@ def ptp(mtype, length, seq, clock=CLOCK, gm=None, tlv=None):
         # optionally cumulativeScaledRateOffset and scaledLastGmFreqChange
         if len(tlv) > 2: h[54:58] = struct.pack(">I", tlv[2])
         if len(tlv) > 3: h[72:76] = struct.pack(">I", tlv[3])
+    if mtype == 12 and SIGNALING_TLV is not None:
+        h = h + SIGNALING_TLV(SIGNALING_NOW)
+        h[2:4] = struct.pack(">H", len(h))
     return bytes(h)
 
 # Run one case: start a new NQPTP, give it a "T" message with the two addresses, and then, for
@@ -114,6 +119,8 @@ def run(name, followups_from, t_id=None, followup_clock=CLOCK, main_clock=CLOCK,
     commands = list(commands)
     while time.time() - t0 < duration:
         now = time.time() - t0
+        global SIGNALING_NOW
+        SIGNALING_NOW = now
         while commands and now >= commands[0][0]:
             c.sendall(commands.pop(0)[1])
         if silent or (quiet is not None and quiet[0] <= now < quiet[1]):
@@ -215,7 +222,7 @@ print("  PASS" if ok else "  FAIL", "- the main address is not ignored, and the 
 # A report is a table. Each row is: clock id, grandmaster id, steps removed, "*" if it is the main address, address, then the Announce, Sync, FollowUp, Signaling, Management and Other counts. Returns the row for an address.
 def statistics_row(text, address):
     for l in text.splitlines():
-        m = re.search(r"(?:^|\s)([0-9a-f]{16})\s+([0-9a-f]{16})\s+(\d+|-)\s+(\*)?(\d+\.\d+\.\d+\.\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+\|\s+(-?\d+\.\d|-)\s+(-?\d+\.\d|-)\s+(\d+\.\d|-)\s*$", l)
+        m = re.search(r"(?:^|\s)([0-9a-f]{16})\s+([0-9a-f]{16})\s+(\d+|-)\s+(\*)?(\d+\.\d+\.\d+\.\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)(?:\s+\|\s+(-?\d+\.\d|-)\s+(-?\d+\.\d|-)\s+(\d+\.\d|-))?\s*$", l)
         if m and m.group(5) == address:
             return {"clock": m.group(1), "grandmaster": m.group(2), "steps": m.group(3),
                     "main": m.group(4) is not None, "n": [int(m.group(i)) for i in range(6, 12)],
@@ -392,6 +399,17 @@ text, slowed, smoothed = slowed_case(0.85, "clock 15% slow", 7.5)
 ok = len(slowed) == 0
 print("  PASS" if ok else "  FAIL", "- a clock 15% slow is not logged as slowed"); fail += not ok
 
+# Case 11v: when Follow_Ups come back, the change in the clock offset while they were missing is logged.
+# Here the clock lost 25 milliseconds during the gap.
+ORIGIN_JUMP_AT = 3.0; ORIGIN_JUMP_NS = int(-25e6)
+text, _ = run("clock offset changes in a gap", SRC, duration=8.0, gap=(2.0, 5.5))
+ORIGIN_JUMP_AT = None; ORIGIN_JUMP_NS = 0
+lines = text.splitlines()
+for l in lines:
+    if "changed by" in l: print("  log:", l.strip()[:200])
+ok = sum("are back." in l for l in lines) == 1 and sum(bool(re.search(r"The clock offset changed by -2[45]\.\d+ milliseconds in that time\.", l)) for l in lines) == 1
+print("  PASS" if ok else "  FAIL", "- the change in the clock offset while Follow_Ups were missing is logged when they are back"); fail += not ok
+
 # Case 11o: Follow_Ups that disappear for a while are logged once, and again when they are back.
 text, _ = run("Follow_Ups disappear", SRC, duration=8.0, gap=(2.0, 5.5))
 lines = text.splitlines()
@@ -461,6 +479,47 @@ shape = table_shape(text)
 ok = shape == "RR-R"
 print("  log:", shape)
 print("  PASS" if ok else "  FAIL", "- a divider between a multi-row table and a single-row one that follows"); fail += not ok
+
+# Case 11u: the TLVs of Signaling messages are logged at debug level 3 when first seen from an address and
+# when they change, not every time. Here a gPTP capable TLV (802.1AS subtype 4) says that its message
+# interval is -3 and, after 3 seconds, 127.
+def signaling_tlv(now):
+    interval = 0xFD if now < 3.0 else 0x7F
+    return struct.pack(">HH", 3, 10) + bytes.fromhex("0080c2") + bytes.fromhex("000004") + bytes([interval, 0, 0, 0])
+SIGNALING_TLV = signaling_tlv
+text, _ = run("signaling TLV", SRC, duration=6.0, other_types=(12,))
+SIGNALING_TLV = None
+lines = text.splitlines()
+rows = [l for l in lines if "Signaling TLV: 0x0003" in l]
+for l in rows: print("  log:", l.strip()[:200])
+ok = len(rows) == 2 and "00-80-c2" in rows[0] and "FD000000" in rows[0] and "7F000000" in rows[1]
+ok = ok and sum("gPTP capable: message interval -3." in l for l in lines) == 1 and sum("gPTP capable: message interval 127." in l for l in lines) == 1
+ok = ok and sum("Signaling TLV: Type" in l for l in lines) == 1
+print("  PASS" if ok else "  FAIL", "- Signaling TLVs are logged when first seen and when they change"); fail += not ok
+
+# Case 11w: a Signaling message with an 802.1AS Message Interval Request is logged at debug level 1 for the main address.
+def interval_tlv(now):
+    interval = 0xFD if now < 3.0 else 0x01
+    return struct.pack(">HH", 3, 12) + bytes.fromhex("0080c2") + bytes.fromhex("000002") + bytes([0x80, interval, 0x80, 3, 0, 0])
+SIGNALING_TLV = interval_tlv
+text, _ = run("message interval request", SRC, duration=6.0, other_types=(12,), verbosity="-v")
+SIGNALING_TLV = None
+lines = text.splitlines()
+for l in lines:
+    if "asks for" in l: print("  log:", l.strip()[:200])
+ok = sum("asks for a Sync interval of 0.125 seconds." in l for l in lines) == 1 and sum("asks for a Sync interval of 2.000 seconds." in l for l in lines) == 1
+ok = ok and not any("Signaling TLV" in l for l in lines)
+print("  PASS" if ok else "  FAIL", "- an interval request is logged at level 1, and the TLV table is not"); fail += not ok
+
+# Case 11x: a grandmaster change at the main address is logged at debug level 1.
+ORIGIN_JUMP_AT = 4.0; ORIGIN_JUMP_NS = int(-3.7e9)
+text, _ = run("grandmaster change at level 1", SRC, duration=7.0, verbosity="-v", switch_gm=(4.0, bytes.fromhex("320c58bb075c0008")))
+ORIGIN_JUMP_AT = None; ORIGIN_JUMP_NS = 0
+lines = text.splitlines()
+for l in lines:
+    if "grandmaster has changed" in l: print("  log:", l.strip()[:200])
+ok = sum(bool(re.search(r"The grandmaster has changed from a81af159aaf20008 to 320c58bb075c0008\.", l)) for l in lines) == 1
+print("  PASS" if ok else "  FAIL", "- a grandmaster change at the main address is logged at level 1"); fail += not ok
 
 # Case 12: nothing is reported unless --statistics is given.
 text, _ = run("no statistics unless asked for", SRC2, "a81af159aaf20008", duration=9.0)

@@ -87,6 +87,10 @@ typedef struct {
   // grandmaster does, the TLV is logged when it changes, along with the change in the offset that
   // was actually measured when the grandmaster last changed.
   int tlv_seen;
+  // the latest Signaling message body that was logged, so that only a change is logged again
+  int signaling_seen;
+  int last_signaling_length;
+  uint8_t last_signaling[64];
   int tlv_log_pending; // the number of TLVs still to be logged, after the grandmaster changes
   uint16_t last_gm_time_base_indicator;
   uint8_t last_gm_phase_change[12];

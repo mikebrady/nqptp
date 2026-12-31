@@ -476,6 +476,9 @@ int main(int argc, char **argv) {
                       case Sync:
                         handle_sync(buf, recv_len, &clocks_private[the_clock], packet_time);
                         break;
+                      case Signaling:
+                        handle_signaling(buf, recv_len, &clocks_private[the_clock]);
+                        break;
                       default:
                         debug_print_buffer(2, sender_string, buf,
                                            recv_len); // unusual messages will have debug level 1.

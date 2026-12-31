@@ -71,6 +71,9 @@ void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *cl
 int clock_has_slowed(clock_source_private_data *record, uint64_t reception_time, uint64_t offset,
                      double *rate);
 
+// Log the TLVs of a Signaling message, at debug level 3, when the first is seen and when they change.
+void handle_signaling(char *buf, ssize_t recv_len, clock_source_private_data *clock_private_info);
+
 // process a "T", "B", "E" or "P" command (with any arguments) for a client
 void process_client_command(int client_id, char *args, uint64_t reception_time);
 
