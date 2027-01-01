@@ -615,6 +615,18 @@ void handle_sync(char *buf, ssize_t recv_len, clock_source_private_data *clock_p
 
       correction_field = correction_field / 65536; // might be signed
 
+      // Syncs from the main address that have disappeared, and are back, are logged
+      if ((clock_private_info->is_main_address != 0) && (debug_level() >= 1)) {
+        if ((clock_private_info->syncs_disappeared != 0) && (clock_private_info->last_sync_arrival_time != 0)) {
+          debug(1, "Syncs from %s are back.", clock_private_info->ip);
+          debug(1, "There were none for %.3f seconds.",
+                1e-9 * (double)(reception_time - clock_private_info->last_sync_arrival_time));
+          clock_private_info->syncs_disappeared = 0;
+          clock_private_info->offset_change_pending = 1;
+        }
+        clock_private_info->last_sync_arrival_time = reception_time;
+      }
+
       // remember when it arrived, for its Follow_Up
       clock_private_info->sync_time = reception_time;
       clock_private_info->sync_time_port = ntohs(msg->header.sourcePortID);
@@ -742,7 +754,7 @@ void handle_signaling(char *buf, ssize_t recv_len, clock_source_private_data *re
                   seconds = seconds / 2.0;
                   power = power + 1;
                 }
-                debug(1, "Signaling from %s asks for a Sync interval of %.3f seconds.", record->ip,
+                debug(3, "Signaling from %s asks for a Sync interval of %.3f seconds.", record->ip,
                       seconds);
               }
             }
@@ -856,15 +868,12 @@ void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *cl
             &clock_private_info->ip);
       uint64_t offset = correctedPreciseOriginTimestamp - reception_time;
       if (clock_private_info->is_main_address != 0) {
-        if ((clock_private_info->follow_ups_missing != 0) &&
-            (clock_private_info->previous_follow_up_reception_time != 0)) {
-          debug(1, "Follow_Ups from %s are back.", clock_private_info->ip);
-          debug(1, "There were none for %.3f seconds.",
-                1e-9 * (double)(reception_time - clock_private_info->previous_follow_up_reception_time));
+        if (clock_private_info->offset_change_pending != 0) {
+          // the Syncs came back (see handle_sync), and this is the first sample since
           if (clock_private_info->previous_offset != 0)
-            debug(1, "The clock offset changed by %.3f milliseconds in that time.",
+            debug(3, "The clock offset changed by %.3f milliseconds in that time.",
                   1e-6 * (double)((int64_t)(offset - clock_private_info->previous_offset)));
-          clock_private_info->follow_ups_missing = 0;
+          clock_private_info->offset_change_pending = 0;
         }
         // this only logs: nothing is done about a slowed or stopped clock
         double slowed_rate = 0.0;
@@ -907,9 +916,9 @@ void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *cl
                 clock_private_info->grandmasterIdentity);
           // calculate the difference between offsets using the smoothed previous offset
           int64_t alternative_new_to_old_clock_offset = clock_private_info->previous_offset - offset;
-          debug(2, "alternative_new_to_old_clock_offset offset is %" PRId64 " ns, %.6f sec.", alternative_new_to_old_clock_offset, alternative_new_to_old_clock_offset * 1E-9);
+          debug(3, "alternative_new_to_old_clock_offset offset is %" PRId64 " ns, %.6f sec.", alternative_new_to_old_clock_offset, alternative_new_to_old_clock_offset * 1E-9);
           // calculate the difference in the clocks
-          int64_t difference_in_reception_times = reception_time - clock_private_info->previous_follow_up_reception_time;
+          int64_t difference_in_reception_times = reception_time - clock_private_info->previous_sync_reception_time;
           // debug(1, "difference in reception times: %" PRId64 ", %.3f sec.", difference_in_reception_times, difference_in_reception_times * 1e-9);
           int64_t new_to_old_clock_offset = clock_private_info->previous_preciseOriginTimestamp - (preciseOriginTimestamp - difference_in_reception_times);
           clock_private_info->grandmasterChangeOffset = alternative_new_to_old_clock_offset;
@@ -927,11 +936,11 @@ void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *cl
                 clock_private_info->clock_id, clock_private_info->previous_offset_grandmaster,
                 clock_private_info->grandmasterIdentity,
                 1e-9 * clock_private_info->last_grandmaster_jump, clock_private_info->ip);
-          debug(2, "new_to_old offset is %" PRId64 " ns, %.6f sec.", clock_private_info->grandmasterChangeOffset, clock_private_info->grandmasterChangeOffset * 1E-9);
-          debug(2, "alternative-to-standard difference is %" PRId64 " ns, %.6f sec.", alternative_new_to_old_clock_offset - new_to_old_clock_offset, (alternative_new_to_old_clock_offset - new_to_old_clock_offset) * 1E-9);
+          debug(3, "new_to_old offset is %" PRId64 " ns, %.6f sec.", clock_private_info->grandmasterChangeOffset, clock_private_info->grandmasterChangeOffset * 1E-9);
+          debug(3, "alternative-to-standard difference is %" PRId64 " ns, %.6f sec.", alternative_new_to_old_clock_offset - new_to_old_clock_offset, (alternative_new_to_old_clock_offset - new_to_old_clock_offset) * 1E-9);
           
           // pretend
-          clock_private_info->previous_offset_time = clock_private_info->previous_follow_up_reception_time;
+          clock_private_info->previous_offset_time = clock_private_info->previous_sync_reception_time;
           clock_private_info->previous_offset = offset;
         }
       }
@@ -1241,5 +1250,5 @@ void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *cl
       debug(2, "Follow_Up message is too small to be valid.");
     }
   }
-  clock_private_info->previous_follow_up_reception_time = reception_time;
+  clock_private_info->previous_sync_reception_time = reception_time;
 }

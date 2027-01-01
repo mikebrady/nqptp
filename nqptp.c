@@ -145,10 +145,6 @@ void termHandler(__attribute__((unused)) int k) { termination_signal = SIGTERM; 
 // Set by the --statistics option.
 int statistics_requested = 0;
 
-// Set by the temporary --follow-up-timing option: time from the arrival of each Follow_Up, as before,
-// and not from the arrival of its Sync.
-static int follow_up_timing_requested = 0;
-
 // How often the statistics are reported: ten seconds, in nanoseconds.
 #define STATISTICS_INTERVAL 10000000000L
 
@@ -185,8 +181,6 @@ int main(int argc, char **argv) {
         debug_level = 1;
       } else if (strcmp(argv[i] + 1, "-statistics") == 0) {
         statistics_requested = 1;
-      } else if (strcmp(argv[i] + 1, "-follow-up-timing") == 0) {
-        follow_up_timing_requested = 1;
       } else if (strcmp(argv[i] + 1, "h") == 0) {
         fprintf(stdout, "    -V     print version,\n"
                         "    -v     verbose log,\n"
@@ -195,7 +189,6 @@ int main(int argc, char **argv) {
                         "    --statistics  every ten seconds, log a table of how many Announce, Sync,\n"
                         "           Follow_Up, Signaling, Management and other messages\n"
                         "           arrived from each timing peer,\n"
-                        "    --follow-up-timing  (temporary) time from Follow_Ups, not from Syncs,\n"
                         "    -h     this help text.\n");
         exit(EXIT_SUCCESS);
       } else {
@@ -482,9 +475,7 @@ int main(int argc, char **argv) {
                                               ntohs(((struct ptp_common_message_header *)buf)->sourcePortID)) != 0) {
                           // the time of the Sync is used, not the time of the Follow_Up
                           uint64_t sync_time = 0;
-                          if (follow_up_timing_requested != 0)
-                            handle_follow_up(buf, recv_len, &clocks_private[the_clock], client_id, packet_time);
-                          else if (sync_time_for_follow_up(&clocks_private[the_clock], buf, recv_len, &sync_time) != 0)
+                          if (sync_time_for_follow_up(&clocks_private[the_clock], buf, recv_len, &sync_time) != 0)
                             handle_follow_up(buf, recv_len, &clocks_private[the_clock], client_id, sync_time);
                         }
                         break;
@@ -856,7 +847,7 @@ uint64_t statistics_task(uint64_t call_time, __attribute__((unused)) void *priva
   return next_call;
 }
 
-#define FOLLOW_UPS_MISSING_AFTER 2000000000L // nanoseconds
+#define SYNCS_MISSING_AFTER 2000000000L // nanoseconds
 
 uint64_t broadcasting_task(uint64_t call_time, __attribute__((unused)) void *private_data) {
   // Every client's clock table is swept: a silent clock is a per-client
@@ -904,8 +895,8 @@ uint64_t broadcasting_task(uint64_t call_time, __attribute__((unused)) void *pri
     }
   }
 
-  // Follow_Ups that have disappeared from the main address of a client's clock are logged once.
-  // They are logged as back, in handle_follow_up(), when they return.
+  // Syncs that have disappeared from the main address of a client's clock are logged once.
+  // They are logged as back, in handle_sync(), when they return.
   uint64_t now = get_time_now();
   for (client_id = 0; (client_id < MAX_CLIENTS) && (debug_level() >= 1); client_id++) { // it is only for the log
     if (client_is_in_use(client_id) != 0) {
@@ -913,14 +904,14 @@ uint64_t broadcasting_task(uint64_t call_time, __attribute__((unused)) void *pri
       int i;
       for (i = 0; i < MAX_CLOCKS; i++) {
         clock_source_private_data *record = &clocks_private[i];
-        if ((record->is_main_address != 0) && (record->follow_ups_missing == 0) &&
-            (record->previous_follow_up_reception_time != 0) &&
-            (now - record->previous_follow_up_reception_time > FOLLOW_UPS_MISSING_AFTER)) {
-          debug(1, "Follow_Ups from %s have disappeared.", record->ip);
+        if ((record->is_main_address != 0) && (record->syncs_disappeared == 0) &&
+            (record->last_sync_arrival_time != 0) &&
+            (now - record->last_sync_arrival_time > SYNCS_MISSING_AFTER)) {
+          debug(1, "Syncs from %s have disappeared.", record->ip);
           debug(1, "The last was %.3f seconds ago.",
-                1e-9 * (double)(now - record->previous_follow_up_reception_time));
+                1e-9 * (double)(now - record->last_sync_arrival_time));
           debug(1, clients[client_id].clock_is_active != 0 ? "The client is active." : "The client is not active.");
-          record->follow_ups_missing = 1;
+          record->syncs_disappeared = 1;
         }
       }
     }

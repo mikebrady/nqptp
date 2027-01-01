@@ -71,7 +71,7 @@ typedef struct {
   int announcements_without_followups; // add 1 for every announce, reset with a followup
   uint64_t clock_id;
   uint64_t previous_offset, previous_offset_time, previous_offset_grandmaster,
-      previous_preciseOriginTimestamp, previous_follow_up_reception_time;
+      previous_preciseOriginTimestamp, previous_sync_reception_time;
   uint64_t mastership_start_time; // set to the time of the first sample used as master
 
   // for garbage collection
@@ -103,7 +103,9 @@ typedef struct {
   uint64_t slow_ref_grandmaster, slow_ref_time;
   int64_t slow_ref_offset;
   int slow_reported;       // the main address's clock has been logged as slowed or stopped
-  int follow_ups_missing;  // the main address's Follow_Ups have been logged as disappeared
+  int syncs_disappeared;   // the main address's Syncs have been logged as disappeared
+  uint64_t last_sync_arrival_time; // when the latest Sync from the principal PTP port arrived, for the log
+  int offset_change_pending; // the Syncs are back: log the change in the offset at the next Follow_Up
   int64_t jitter_estimate;       // a running estimate of the size of the jitter in the offset, in nanoseconds
   uint64_t last_packet_clock_id; // the clock identity in the latest message from this address
   uint64_t last_grandmaster_id;  // the grandmaster identity in the latest Announce from this address

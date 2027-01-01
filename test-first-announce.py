@@ -403,16 +403,16 @@ lines = text.splitlines()
 for l in lines:
     if "changed by" in l: print("  log:", l.strip()[:200])
 ok = sum("are back." in l for l in lines) == 1 and sum(bool(re.search(r"The clock offset changed by -2[45]\.\d+ milliseconds in that time\.", l)) for l in lines) == 1
-print("  PASS" if ok else "  FAIL", "- the change in the clock offset while Follow_Ups were missing is logged when they are back"); fail += not ok
+print("  PASS" if ok else "  FAIL", "- the change in the clock offset while Syncs were missing is logged when they are back"); fail += not ok
 
-# Case 11o: Follow_Ups that disappear for a while are logged once, and again when they are back.
+# Case 11o: Syncs that disappear for a while are logged once, and again when they are back.
 text, _ = run("Follow_Ups disappear", SRC, duration=8.0, gap=(2.0, 5.5))
 lines = text.splitlines()
 for l in lines:
     if "disappeared" in l or "are back" in l or "none for" in l or "was " in l and "seconds ago" in l: print("  log:", l.strip()[:200])
 ok = sum("have disappeared." in l for l in lines) == 1 and sum("are back." in l for l in lines) == 1
 ok = ok and any(re.search(r"The last was 2\.\d+ seconds ago", l) for l in lines) and any(re.search(r"There were none for 3\.\d+ seconds", l) for l in lines)
-print("  PASS" if ok else "  FAIL", "- Follow_Ups that disappear are logged once, and again when they are back"); fail += not ok
+print("  PASS" if ok else "  FAIL", "- Syncs that disappear are logged once, and again when they are back"); fail += not ok
 
 # Case 11p: an "E" is logged, and monitoring carries on: the packets are still handled and the statistics still logged.
 text, _ = run("E is logged only", SRC, duration=12.0, extra_args=["--statistics"], commands=[(2.0, b"E\n")])
@@ -492,19 +492,23 @@ ok = ok and sum("gPTP capable: message interval -3." in l for l in lines) == 1 a
 ok = ok and sum("Signaling TLV: Type" in l for l in lines) == 1
 print("  PASS" if ok else "  FAIL", "- Signaling TLVs are logged when first seen and when they change"); fail += not ok
 
-# Case 11w: a Signaling message with an 802.1AS Message Interval Request is logged at debug level 1 for the main address.
+# Case 11w: a Signaling message with an 802.1AS Message Interval Request is logged at debug level 3 for the main address.
 def interval_tlv(now):
     interval = 0xFD if now < 3.0 else 0x01
     return struct.pack(">HH", 3, 12) + bytes.fromhex("0080c2") + bytes.fromhex("000002") + bytes([0x80, interval, 0x80, 3, 0, 0])
 SIGNALING_TLV = interval_tlv
-text, _ = run("message interval request", SRC, duration=6.0, other_types=(12,), verbosity="-v")
+text, _ = run("message interval request", SRC, duration=6.0, other_types=(12,), verbosity="-vvv")
 SIGNALING_TLV = None
 lines = text.splitlines()
 for l in lines:
     if "asks for" in l: print("  log:", l.strip()[:200])
 ok = sum("asks for a Sync interval of 0.125 seconds." in l for l in lines) == 1 and sum("asks for a Sync interval of 2.000 seconds." in l for l in lines) == 1
-ok = ok and not any("Signaling TLV" in l for l in lines)
-print("  PASS" if ok else "  FAIL", "- an interval request is logged at level 1, and the TLV table is not"); fail += not ok
+print("  PASS" if ok else "  FAIL", "- an interval request is logged at level 3"); fail += not ok
+SIGNALING_TLV = interval_tlv
+text, _ = run("message interval request, -vv", SRC, duration=6.0, other_types=(12,), verbosity="-vv")
+SIGNALING_TLV = None
+ok = not any("asks for a Sync interval" in l for l in text.splitlines())
+print("  PASS" if ok else "  FAIL", "- an interval request is not logged at level 2"); fail += not ok
 
 # Case 11x: a grandmaster change at the main address is logged at debug level 1.
 ORIGIN_JUMP_AT = 4.0; ORIGIN_JUMP_NS = int(-3.7e9)

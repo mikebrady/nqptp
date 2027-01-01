@@ -88,7 +88,7 @@ requiring the daemon to run as root.
 .PP
 At debug level 1,
 .B nqptp
-logs when the grandmaster clock at a client's main address has slowed or stopped (it advanced by less than 80% of the elapsed time over four seconds), when the Follow_Ups from the main address have disappeared (none for two seconds), and when they are back, with how much the clock offset changed while they were missing.
+logs when the grandmaster clock at a client's main address has slowed or stopped (it advanced by less than 80% of the elapsed time over four seconds), when the Syncs from the main address have disappeared (none for two seconds), and when they are back. At debug level 3 it also logs how much the clock offset changed while they were missing.
 Nothing is done about it.
 .PP
 Only one instance of
