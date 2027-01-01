@@ -53,8 +53,9 @@ addresses from which nothing has arrived. Only the main clock's addresses, and t
 grandmaster if that is a different clock, are reported: messages from an address that carries
 neither identity are discarded. Each row also shows the grandmaster and the number of steps
 from it, as given in the latest Announce from the address. For the main address, and for each address that
-carries the identity of the main clock or of its grandmaster, at debug level 2 (\fB\-vv\fP) and above each row also shows, after a vertical bar, the correction field of its latest Follow_Up, the difference, in microseconds, between its
+carries the identity of the main clock or of its grandmaster, at debug level 2 (\fB\-vv\fP) and above each row also shows, after a vertical bar, the difference, in microseconds, between its
 smoothed time offset and the main address's, and an estimate of its jitter. Only the main address provides timing. The counts start again after each report.
+An address can send from more than one PTP port, and each has its own row, with its PTP port number in the PTP Port column. The principal PTP port of an address, the one with the best clock information in its Announce messages, provides the timing for the address, and the principal PTP port of the main address is marked with an asterisk before the address. Until Announce messages show which is best, the principal is the first PTP port that was seen. The correction field, the offset and the jitter are shown on the principal's row only.
 If no message at all arrives in an interval, the table is not logged: a line \(lq...\(rq is logged instead (unless no table has yet been logged), and nothing more until a message arrives. The next interval then starts with the first message after the gap.
 The report is logged whatever the verbosity.
 A line "--" separates a table that has more than one row from the tables before and after it, so there is none between tables that each have one row.

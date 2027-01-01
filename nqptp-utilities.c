@@ -170,7 +170,7 @@ void debug_print_buffer(int level, char * sender, char *buf, size_t buf_len) {
         debug(level, "SYNC: \"%s\".", obf);
         break;
       case 0x18:
-        debug(level, "FLUP: \"%s\".", obf);
+        debug(3, "FLUP: \"%s\".", obf);
         break;
       case 0x19:
         debug(level, "DRSP: \"%s\".", obf);

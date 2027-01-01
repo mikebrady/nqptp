@@ -52,6 +52,20 @@ int packet_clock_id_is_acceptable(int client_id, clock_source_private_data *cloc
 void count_message(clock_source_private_data *clock_private_info, int message_type, int accepted,
                    uint64_t packet_clock_id, const char *buf, ssize_t recv_len);
 
+// Set by the --statistics option. Without it, and without debug logging, nothing is gathered
+// for the statistics.
+extern int statistics_requested;
+
+// Find the record of a PTP port's stream of messages from an address, making one if there is room.
+// Returns NULL if there is no room.
+ptp_stream *stream_for_port(clock_source_private_data *record, uint16_t port);
+
+// Whether messages from a PTP port are the ones that provide the timing for an address. The first PTP
+// port seen is, until Announce messages show that another has better clock information.
+int is_principal_port(clock_source_private_data *record, uint16_t port);
+int sync_time_for_follow_up(clock_source_private_data *clock_private_info, char *buf, ssize_t recv_len,
+                            uint64_t *sync_time);
+
 // note, and log once, the first Follow_Up from any address of the client's timing peer group
 void note_follow_up(int client_id, clock_source_private_data *clock_private_info);
 

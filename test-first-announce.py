@@ -49,7 +49,7 @@ ORIGIN_JUMP_NS = 0  # by this many nanoseconds, as when the grandmaster changes
 SIGNALING_TLV = None  # if not None, a function from the time in seconds to the TLV bytes put in Signaling messages
 SIGNALING_NOW = 0.0
 
-def ptp(mtype, length, seq, clock=CLOCK, gm=None, tlv=None):
+def ptp(mtype, length, seq, clock=CLOCK, gm=None, tlv=None, port=32915, priority1=250):
     h = bytearray(length)
     h[0] = 0x10 | mtype
     h[1] = 2
@@ -60,10 +60,10 @@ def ptp(mtype, length, seq, clock=CLOCK, gm=None, tlv=None):
         ns = int((time.time() - ORIGIN_T0) * ORIGIN_RATE * 1e9) + 10**12
         if ORIGIN_JUMP_AT is not None and time.time() - RUN_T0 >= ORIGIN_JUMP_AT: ns += ORIGIN_JUMP_NS
         h[34:40] = (ns // 10**9).to_bytes(6, "big"); h[40:44] = struct.pack(">I", ns % 10**9)
-    h[28:30] = struct.pack(">H", 32915)
+    h[28:30] = struct.pack(">H", port)
     h[30:32] = struct.pack(">H", seq)
     if mtype == 11:
-        h[47] = 250; h[52] = 245; h[53:61] = gm if gm else clock
+        h[47] = priority1; h[52] = 245; h[53:61] = gm if gm else clock
     if mtype == 8 and tlv is not None:
         # a Follow_Up Information TLV. "tlv" is (gmTimeBaseIndicator, lastGmPhaseChange as 12 bytes).
         h[44:48] = struct.pack(">HH", 3, 28)
@@ -99,7 +99,7 @@ def ptp(mtype, length, seq, clock=CLOCK, gm=None, tlv=None):
 # "verbosity" is the debug verbosity option for NQPTP, or None for none.
 # If "followup_also_from" is given, the same Sync and Follow_Up messages are also sent from that address.
 def run(name, followups_from, t_id=None, followup_clock=CLOCK, main_clock=CLOCK, announce_gm=None,
-        duration=3.0, extra_args=(), followup_also_from=None, other_types=(), verbosity="-vvv", announce_also_from=None, switch_gm=None, also_announce_gm=None, tlv_fn=None, gap=None, commands=(), silent=False, quiet=None, addresses=None):
+        duration=3.0, extra_args=(), followup_also_from=None, other_types=(), verbosity="-vvv", announce_also_from=None, switch_gm=None, also_announce_gm=None, tlv_fn=None, gap=None, commands=(), silent=False, quiet=None, addresses=None, second_stream=None):
     # start from a new NQPTP every time, so that nothing is left over from the last case
     subprocess.run(["pkill", "-x", "nqptp"]); time.sleep(0.5)
     log = open(LOG, "wb")
@@ -131,11 +131,16 @@ def run(name, followups_from, t_id=None, followup_clock=CLOCK, main_clock=CLOCK,
             raw.sendto(udp_from_src(320, ptp(11, 64, n, main_clock, gm_now)), ("127.0.0.1", 0))
             if announce_also_from is not None:
                 raw.sendto(udp_from_src(320, ptp(11, 64, n, followup_clock, also_announce_gm if also_announce_gm is not None else gm_now), announce_also_from), ("127.0.0.1", 0))
+            if second_stream is not None:  # a second PTP port, with its own Announce clock information
+                raw.sendto(udp_from_src(320, ptp(11, 64, n, main_clock, gm_now, port=second_stream[0], priority1=second_stream[1])), ("127.0.0.1", 0))
             n += 1; next_announce += 0.25
         if followups_from is not None and now >= 0.3 and now >= next_sync and not (gap is not None and gap[0] <= now < gap[1]):
             for a in [followups_from] + ([followup_also_from] if followup_also_from else []):
                 raw.sendto(udp_from_src(319, ptp(0, 44, n, followup_clock), a), ("127.0.0.1", 0))
                 raw.sendto(udp_from_src(320, ptp(8, 90, n, followup_clock, tlv=tlv_fn(now) if tlv_fn else None), a), ("127.0.0.1", 0))
+            if second_stream is not None:
+                raw.sendto(udp_from_src(319, ptp(0, 44, n, followup_clock, port=second_stream[0]), followups_from), ("127.0.0.1", 0))
+                raw.sendto(udp_from_src(320, ptp(8, 90, n, followup_clock, port=second_stream[0]), followups_from), ("127.0.0.1", 0))
             for other_type in other_types:
                 raw.sendto(udp_from_src(319, ptp(other_type, 44, n, followup_clock), followups_from), ("127.0.0.1", 0))
             next_sync += 0.125
@@ -222,11 +227,11 @@ print("  PASS" if ok else "  FAIL", "- the main address is not ignored, and the 
 # A report is a table. Each row is: clock id, grandmaster id, steps removed, "*" if it is the main address, address, then the Announce, Sync, FollowUp, Signaling, Management and Other counts. Returns the row for an address.
 def statistics_row(text, address):
     for l in text.splitlines():
-        m = re.search(r"(?:^|\s)([0-9a-f]{16})\s+([0-9a-f]{16})\s+(\d+|-)\s+(\*)?(\d+\.\d+\.\d+\.\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)(?:\s+\|\s+(-?\d+\.\d|-)\s+(-?\d+\.\d|-)\s+(\d+\.\d|-))?\s*$", l)
+        m = re.search(r"(?:^|\s)([0-9a-f]{16})\s+([0-9a-f]{16})\s+(\d+|-)\s+(\*)?(\d+\.\d+\.\d+\.\d+)\s+(\d+|-)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)(?:\s+\|\s+(-?\d+\.\d|-)\s+(\d+\.\d|-))?\s*$", l)
         if m and m.group(5) == address:
             return {"clock": m.group(1), "grandmaster": m.group(2), "steps": m.group(3),
-                    "main": m.group(4) is not None, "n": [int(m.group(i)) for i in range(6, 12)],
-                    "correction": m.group(12), "offset": m.group(13), "jitter": m.group(14)}
+                    "main": m.group(4) is not None, "port": m.group(6), "n": [int(m.group(i)) for i in range(7, 13)],
+                    "offset": m.group(13), "jitter": m.group(14)}
     return None
 
 # Case 9: the statistics are reported for both addresses, and the messages are counted.
@@ -363,20 +368,10 @@ print("  PASS" if ok else "  FAIL", "- a phase change that matches the measured 
 
 ORIGIN_JUMP_AT = None
 
-# Case 11l: the correction field of the Follow_Up messages is shown, in microseconds, in the statistics.
-FOLLOW_UP_CORRECTION_NS = 2500000
-text, _ = run("correction field", SRC2, "a81af159aaf20008", duration=11.0, extra_args=["--statistics"],
-              followup_also_from=SRC, announce_also_from=SRC2)
-FOLLOW_UP_CORRECTION_NS = 0
-m, o = statistics_row(text, SRC), statistics_row(text, SRC2)
-print("  log:", m and m["correction"], o and o["correction"])
-ok = m is not None and o is not None and m["correction"] == "2500.0" and o["correction"] == "2500.0"
-print("  PASS" if ok else "  FAIL", "- the correction field of the Follow_Up messages is shown in the statistics"); fail += not ok
-
-# Case 11r: the correction, offset and jitter are hyphens for an address that sent no Follow_Ups.
+# Case 11r: the offset and jitter are hyphens for an address that sent no Follow_Ups.
 text, _ = run("no correction without Follow_Ups", SRC2, "a81af159aaf20008", duration=11.0, extra_args=["--statistics"])
 m = statistics_row(text, SRC2)
-ok = m is not None and m["correction"] == "-" and m["offset"] == "-" and m["jitter"] == "-"
+ok = m is not None and m["offset"] == "-" and m["jitter"] == "-"
 print("  PASS" if ok else "  FAIL", "- hyphens for an address that sent no Follow_Ups"); fail += not ok
 
 # Case 11n: a grandmaster clock that has slowed a lot, or stopped, is logged, and smoothing carries on.
@@ -447,12 +442,12 @@ print("  PASS" if ok else "  FAIL", "- after a gap, logging resumes with an inte
 # Case 11t: the columns after Other, with the vertical bar that begins them, need -vv.
 text, _ = run("columns after Other at -v", SRC, duration=11.0, extra_args=["--statistics"], verbosity="-v")
 lines = [l for l in text.splitlines() if "nqptp.c:" in l and ("ANNC" in l or SRC in l)]
-ok = len(lines) == 2 and all("|" not in l and "Jitter" not in l and "Last CF" not in l for l in lines) and lines[0].rstrip().endswith("Other")
+ok = len(lines) == 2 and all("|" not in l and "Jitter" not in l for l in lines) and lines[0].rstrip().endswith("Other")
 print("  PASS" if ok else "  FAIL", "- at -v the line ends with the Other column"); fail += not ok
 text, _ = run("columns after Other at -vv", SRC, duration=11.0, extra_args=["--statistics"], verbosity="-vv")
 lines = [l for l in text.splitlines() if "ANNC" in l]
-ok = len(lines) == 1 and "Other  |  Last CF-uS  Offset-uS  Jitter-uS" in lines[0]
-print("  PASS" if ok else "  FAIL", "- at -vv the line continues with a bar, Last CF-uS, Offset-uS and Jitter-uS"); fail += not ok
+ok = len(lines) == 1 and "Other  |  Offset-uS  Jitter-uS" in lines[0]
+print("  PASS" if ok else "  FAIL", "- at -vv the line continues with a bar, Offset-uS and Jitter-uS"); fail += not ok
 
 # Case 11s: a "--" line separates a table that has more than one row from the tables before and after it,
 # and there is none between tables that each have one row.
@@ -520,6 +515,22 @@ for l in lines:
     if "grandmaster has changed" in l: print("  log:", l.strip()[:200])
 ok = sum(bool(re.search(r"The grandmaster has changed from a81af159aaf20008 to 320c58bb075c0008\.", l)) for l in lines) == 1
 print("  PASS" if ok else "  FAIL", "- a grandmaster change at the main address is logged at level 1"); fail += not ok
+
+# Case 11y: an address can send from more than one PTP port. Each has its own row in the statistics, and the one with
+# the best clock information, the principal, provides the timing and is marked. At first the principal is the first
+# stream seen, and the lowest PTP port number settles a tie.
+for second_p1, expected_principal, label in ((250, "32915", "equal clock information"), (200, "32918", "better clock information")):
+    text, _ = run("two PTP ports, " + label, SRC, duration=11.0, extra_args=["--statistics"], verbosity="-v",
+                  second_stream=(32918, second_p1))
+    rows = [l for l in text.splitlines() if re.search(r"[\s*]127\.0\.0\.2\s+3\d{4}\s", l)]
+    for l in rows[:3]: print("  log:", l.strip()[:200])
+    starred = [l for l in rows if re.search(r"\*127\.0\.0\.2\s+(\d+)", l)]
+    ok = len(rows) >= 2 and len(starred) >= 1
+    ok = ok and all(re.search(r"\*127\.0\.0\.2\s+" + expected_principal + r"\s", l) for l in starred)
+    ok = ok and any(re.search(r"[\s*]127\.0\.0\.2\s+" + ("32918" if expected_principal == "32915" else "32915") + r"\s", l) for l in rows)
+    switched = [l for l in text.splitlines() if "The principal clock at 127.0.0.2 is now PTP port 32918, not 32915." in l]
+    ok = ok and (len(switched) == 1) == (expected_principal == "32918" and True)
+    print("  PASS" if ok else "  FAIL", "- with two PTP ports, the principal is marked (" + label + ")"); fail += not ok
 
 # Case 12: nothing is reported unless --statistics is given.
 text, _ = run("no statistics unless asked for", SRC2, "a81af159aaf20008", duration=9.0)

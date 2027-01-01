@@ -68,7 +68,7 @@ void process_client_command(int client_id, char *args, uint64_t reception_time) 
   // clock_is_active is made true by Play and false by Pause or End.
   if (command != NULL) {
     if ((strcmp(command, "B") == 0) && (ip_list == NULL)) {
-      debug(2, "Play.");
+      debug(3, "Play.");
       // We want to avoid, as much as possible, resetting the clock smoothing.
       // If we know the clock is already active or
       // if it's only been a short time since we know it was last active
@@ -107,10 +107,10 @@ void process_client_command(int client_id, char *args, uint64_t reception_time) 
       client->clock_is_active = 1;
       client->clock_validity_expiration_time = 0;
     } else if ((strcmp(command, "E") == 0) && (ip_list == NULL)) {
-      debug(2, "Stop");
+      debug(3, "Stop");
       debug(1, "An 'E' command was received.");
       if (client->clock_is_active) {
-        debug(2, "reset clock_validity_expiration_time to 2.25 seconds in the future.");
+        debug(3, "reset clock_validity_expiration_time to 2.25 seconds in the future.");
         client->clock_validity_expiration_time =
             reception_time + 2250000000; // expiration time can be very soon after an "E"
         client->clock_is_active = 0;
@@ -122,10 +122,10 @@ void process_client_command(int client_id, char *args, uint64_t reception_time) 
       // A pause always seems to turn into a Stop in now more than a few seconds, and the
       // clock keeps going, it seems so there is nothing to do here.
     } else if ((command == NULL) || ((strcmp(command, "T") == 0) && (ip_list == NULL))) {
-      debug(2, "Stop Timing for client \"%s\".", get_client_name(client_id));
+      debug(3, "Stop Timing for client \"%s\".", get_client_name(client_id));
       client->clock_is_active = 0;
       client->first_follow_up_seen = 0;
-      debug(2, "Clear timing peer group.");
+      debug(3, "Clear timing peer group.");
       // Clear only THIS client's clocks. When this cleared a daemon-wide
       // table, a room leaving an AirPlay 2 group took every other room on
       // the host down with it.
@@ -136,7 +136,7 @@ void process_client_command(int client_id, char *args, uint64_t reception_time) 
       // this client's SMI may have obsolete stuff in it
       update_master_clock_info(client_id, 0, NULL, 0, 0, 0, 0);
     } else if (strcmp(command, "T") == 0) {
-      debug(2, "Start Timing for client \"%s\".", get_client_name(client_id));
+      debug(3, "Start Timing for client \"%s\".", get_client_name(client_id));
       // Split the list of addresses into tokens. Empty tokens (from repeated spaces) are skipped
       // and anything beyond the size of the clock table could not be used anyway.
       char *address[MAX_CLOCKS];
@@ -211,14 +211,14 @@ void process_client_command(int client_id, char *args, uint64_t reception_time) 
           clock_private_info[t].expected_clock_id = expected_clock_id;
           clock_private_info[t].mismatch_reported = 0;
           if (a == 0)
-            debug(2, "Monitor clock at %s.", addresses_start[a]);
+            debug(3, "Monitor clock at %s.", addresses_start[a]);
           else
-            debug(2, "Watch for Follow_Up messages from %s.", addresses_start[a]);
+            debug(3, "Watch for Follow_Up messages from %s.", addresses_start[a]);
         }
         // otherwise, drop it
       }
       // a new clock timing record will be started now
-      debug(2, "reset clock_validity_expiration_time to 5.0 seconds in the future.");
+      debug(3, "reset clock_validity_expiration_time to 5.0 seconds in the future.");
       client->clock_validity_expiration_time =
           reception_time + 5000000000L; // clock can stop as soon as 6 seconds after a "T"
     } else {
@@ -321,27 +321,53 @@ int packet_clock_id_is_acceptable(int client_id, clock_source_private_data *cloc
 void count_message(clock_source_private_data *clock_private_info, int message_type, int accepted,
                    uint64_t packet_clock_id, const char *buf, ssize_t recv_len) {
   clock_private_info->last_packet_clock_id = packet_clock_id;
+  const struct ptp_announce_message *announce = NULL;
   if ((message_type == Announce) && ((size_t)recv_len >= sizeof(struct ptp_announce_message))) {
-    const struct ptp_announce_message *msg = (const struct ptp_announce_message *)buf;
+    announce = (const struct ptp_announce_message *)buf;
     clock_private_info->last_grandmaster_id =
-        (((uint64_t)nctohl(&msg->announce.grandmasterIdentity[0])) << 32) +
-        nctohl(&msg->announce.grandmasterIdentity[4]);
-    clock_private_info->last_steps_removed = ntohs(msg->announce.stepsRemoved);
-    clock_private_info->last_steps_removed_valid = 1;
+        (((uint64_t)nctohl(&announce->announce.grandmasterIdentity[0])) << 32) +
+        nctohl(&announce->announce.grandmasterIdentity[4]);
   }
-  if (accepted != 0) {
-    if (message_type == Announce)
-      clock_private_info->announces_received++;
-    else if (message_type == Sync)
-      clock_private_info->syncs_received++;
-    else if (message_type == Follow_Up)
-      clock_private_info->follow_ups_received++;
-    else if (message_type == Signaling)
-      clock_private_info->signalings_received++;
-    else if (message_type == Management)
-      clock_private_info->managements_received++;
-    else
-      clock_private_info->others_received++;
+  // Everything else is for --statistics, or for the log at debug level 2 and above, so nothing
+  // more is done without one of them.
+  if ((statistics_requested != 0) || (debug_level() >= 2)) {
+    if (recv_len >= (ssize_t)sizeof(struct ptp_common_message_header)) {
+      const struct ptp_common_message_header *header = (const struct ptp_common_message_header *)buf;
+      ptp_stream *stream = stream_for_port(clock_private_info, ntohs(header->sourcePortID));
+      if (stream != NULL) {
+        // The first message from a PTP port is logged, to show which PTP ports an address uses.
+        if (stream->packet_clock_id == 0) {
+          unsigned int streams_so_far = 0;
+          unsigned int s = 0;
+          for (s = 0; s < MAX_PTP_STREAMS; s++) {
+            if (clock_private_info->streams[s].in_use != 0)
+              streams_so_far++;
+          }
+          debug(3, "Messages from %s include clock %" PRIx64 ", PTP port %u (%u so far from this address).",
+                clock_private_info->ip, packet_clock_id, (unsigned int)stream->port, streams_so_far);
+        }
+        stream->packet_clock_id = packet_clock_id;
+        if (announce != NULL) {
+          stream->statistics_grandmaster_id = clock_private_info->last_grandmaster_id;
+          stream->statistics_steps = ntohs(announce->announce.stepsRemoved);
+          stream->statistics_steps_valid = 1;
+        }
+        if (accepted != 0) {
+          if (message_type == Announce)
+            stream->announces_received++;
+          else if (message_type == Sync)
+            stream->syncs_received++;
+          else if (message_type == Follow_Up)
+            stream->follow_ups_received++;
+          else if (message_type == Signaling)
+            stream->signalings_received++;
+          else if (message_type == Management)
+            stream->managements_received++;
+          else
+            stream->others_received++;
+        }
+      }
+    }
   }
 }
 
@@ -355,18 +381,80 @@ void note_follow_up(int client_id, clock_source_private_data *clock_private_info
         1.0 * (get_time_now() - clock_private_info->monitoring_start_time) / 1000000000;
     if (client->first_follow_up_seen == 0) {
       client->first_follow_up_seen = 1;
-      debug(1,
+      debug(3,
             "First Follow_Up for client \"%s\" is from %s (%s), %.3f seconds after monitoring began.",
             get_client_name(client_id), clock_private_info->ip,
             clock_private_info->is_main_address != 0 ? "the main address" : "another address",
             seconds_since_monitoring_began);
     } else {
-      debug(1, "First Follow_Up from %s (%s) for client \"%s\", %.3f seconds after monitoring began.",
+      debug(3, "First Follow_Up from %s (%s) for client \"%s\", %.3f seconds after monitoring began.",
             clock_private_info->ip,
             clock_private_info->is_main_address != 0 ? "the main address" : "another address",
             get_client_name(client_id), seconds_since_monitoring_began);
     }
   }
+}
+
+// Whether stream a has better clock information than stream b, by the order of IEEE Std 1588 for
+// comparing clocks: priority1, class, accuracy, variance (which are in the quality), priority2,
+// grandmaster identity and steps removed. The PTP port number, lowest first, settles the rest.
+static int stream_is_better(const ptp_stream *a, const ptp_stream *b) {
+  int better = 0;
+  if (a->priority1 != b->priority1)
+    better = a->priority1 < b->priority1;
+  else if (a->quality != b->quality)
+    better = a->quality < b->quality;
+  else if (a->priority2 != b->priority2)
+    better = a->priority2 < b->priority2;
+  else if (a->grandmaster_id != b->grandmaster_id)
+    better = a->grandmaster_id < b->grandmaster_id;
+  else if (a->steps_removed != b->steps_removed)
+    better = a->steps_removed < b->steps_removed;
+  else
+    better = a->port < b->port;
+  return better;
+}
+
+// Choose the principal stream of an address: the one with the best clock information of those that
+// have sent an Announce. Until one has, the principal is the first stream seen (see
+// is_principal_port). The clock information for the address is then the principal's.
+static void choose_principal(clock_source_private_data *record) {
+  ptp_stream *best = NULL;
+  unsigned int i;
+  for (i = 0; i < MAX_PTP_STREAMS; i++) {
+    ptp_stream *candidate = &record->streams[i];
+    if ((candidate->in_use != 0) && (candidate->announce_seen != 0) &&
+        ((best == NULL) || (stream_is_better(candidate, best) != 0)))
+      best = candidate;
+  }
+  if (best != NULL) {
+    if ((record->principal_valid == 0) || (record->principal_port != best->port)) {
+      if (record->principal_valid != 0)
+        debug(1, "The principal clock at %s is now PTP port %u, not %u.", record->ip,
+              (unsigned int)best->port, (unsigned int)record->principal_port);
+      record->principal_valid = 1;
+      record->principal_port = best->port;
+    }
+    record->grandmasterIdentity = best->grandmaster_id;
+    record->grandmasterPriority1 = best->priority1;
+    record->grandmasterQuality = best->quality;
+    record->grandmasterClass = (best->quality >> 24) & 0xff;
+    record->grandmasterAccuracy = (best->quality >> 16) & 0xff;
+    record->grandmasterVariance = best->quality & 0xffff;
+    record->grandmasterPriority2 = best->priority2;
+    record->stepsRemoved = best->steps_removed;
+    record->clock_port_number = best->port;
+  }
+}
+
+int is_principal_port(clock_source_private_data *record, uint16_t port) {
+  if (record->principal_valid == 0) { // the first stream seen is the principal until there is better information
+    if (stream_for_port(record, port) != NULL) {
+      record->principal_valid = 1;
+      record->principal_port = port;
+    }
+  }
+  return (record->principal_valid != 0) && (record->principal_port == port);
 }
 
 void handle_announce(char *buf, ssize_t recv_len, clock_source_private_data *clock_private_info,
@@ -381,12 +469,8 @@ void handle_announce(char *buf, ssize_t recv_len, clock_source_private_data *clo
     packet_clock_id = packet_clock_id << 32;
     packet_clock_id = packet_clock_id + packet_clock_id_low;
     clock_private_info->clock_id = packet_clock_id;
-    clock_private_info->grandmasterPriority1 =
-        msg->announce.grandmasterPriority1; // need this for possibly pinging it later...
-    clock_private_info->grandmasterPriority2 =
-        msg->announce.grandmasterPriority2; // need this for possibly pinging it later...
 
-    debug(2, "announcement seen from %" PRIx64 " at %s.", clock_private_info->clock_id,
+    debug(3, "announcement seen from %" PRIx64 " at %s.", clock_private_info->clock_id,
           clock_private_info->ip);
 
     // only the main address is ever woken up, so only it counts Announces without Follow_Ups
@@ -402,21 +486,21 @@ void handle_announce(char *buf, ssize_t recv_len, clock_source_private_data *clo
     grandmaster_clock_id = grandmaster_clock_id << 32;
     grandmaster_clock_id = grandmaster_clock_id + grandmaster_clock_id_low;
     uint32_t clockQuality = ntohl(msg->announce.grandmasterClockQuality);
-    uint8_t clockClass = (clockQuality >> 24) & 0xff;
-    uint8_t clockAccuracy = (clockQuality >> 16) & 0xff;
-    uint16_t offsetScaledLogVariance = clockQuality & 0xffff;
     uint16_t stepsRemoved = ntohs(msg->announce.stepsRemoved);
     uint16_t sourcePortID = ntohs(msg->header.sourcePortID);
 
-    clock_private_info->grandmasterIdentity = grandmaster_clock_id;
-    clock_private_info->grandmasterPriority1 = msg->announce.grandmasterPriority1;
-    clock_private_info->grandmasterQuality = clockQuality;
-    clock_private_info->grandmasterClass = clockClass;
-    clock_private_info->grandmasterAccuracy = clockAccuracy;
-    clock_private_info->grandmasterVariance = offsetScaledLogVariance;
-    clock_private_info->grandmasterPriority2 = msg->announce.grandmasterPriority2;
-    clock_private_info->stepsRemoved = stepsRemoved;
-    clock_private_info->clock_port_number = sourcePortID;
+    // Keep the clock information from each PTP port. The principal stream is the one with the best
+    // clock information, and the clock information for the address is the principal's.
+    ptp_stream *stream = stream_for_port(clock_private_info, sourcePortID);
+    if (stream != NULL) {
+      stream->announce_seen = 1;
+      stream->priority1 = msg->announce.grandmasterPriority1;
+      stream->quality = clockQuality;
+      stream->priority2 = msg->announce.grandmasterPriority2;
+      stream->grandmaster_id = grandmaster_clock_id;
+      stream->steps_removed = stepsRemoved;
+      choose_principal(clock_private_info);
+    }
 
     // Don't send the first Announce here, straight away -- the clock may already be sending Sync
     // messages, in which case it doesn't need to be woken up. If it really is silent, the
@@ -425,8 +509,73 @@ void handle_announce(char *buf, ssize_t recv_len, clock_source_private_data *clo
   }
 }
 
+// Find the record of a PTP port's stream of messages from an address, making one if there is room.
+// Returns NULL if there is no room.
+ptp_stream *stream_for_port(clock_source_private_data *record, uint16_t port) {
+  ptp_stream *found = NULL;
+  unsigned int i;
+  for (i = 0; i < MAX_PTP_STREAMS; i++) {
+    if ((found == NULL) && (record->streams[i].in_use != 0) && (record->streams[i].port == port))
+      found = &record->streams[i];
+  }
+  for (i = 0; i < MAX_PTP_STREAMS; i++) {
+    if ((found == NULL) && (record->streams[i].in_use == 0)) {
+      found = &record->streams[i];
+      memset(found, 0, sizeof(ptp_stream));
+      found->in_use = 1;
+      found->port = port;
+    }
+  }
+  return found;
+}
+
+// Note a message's sequence number, and log any messages that are missing before it.
+// Sequence numbers are 16 bits and count up by one from each PTP port. A step of more than 1000 is
+// taken to be a restart of the sender, not a loss of messages.
+static void check_sequence(const char *kind, const char *ip, uint16_t port, int *seen,
+                           uint16_t *last, unsigned int *missing, uint16_t sequence_id) {
+  if (debug_level() >= 3) { // it is only for the log
+    if (*seen != 0) {
+      uint16_t step = (uint16_t)(sequence_id - *last);
+      if ((step > 1) && (step <= 1000)) {
+        *missing = *missing + (step - 1u);
+        debug(3, "%u %s missing before sequence number %u from %s, PTP port %u.", step - 1u, kind,
+              (unsigned int)sequence_id, ip, (unsigned int)port);
+      } else if (step > 1000) {
+        debug(3, "The %s sequence number from %s, PTP port %u, went from %u to %u.", kind, ip,
+              (unsigned int)port, (unsigned int)*last, (unsigned int)sequence_id);
+      }
+    }
+    *seen = 1;
+    *last = sequence_id;
+  }
+}
+
+// The timing is taken from the arrival of a Sync, not of its Follow_Up: a Follow_Up is sent after
+// its Sync, so its arrival is later by an amount that varies. A Sync is paired with the Follow_Up that
+// has the same PTP port and sequence number. Only the principal PTP port of an address is timed.
+// Returns 1 and sets *sync_time if the Sync for this Follow_Up has arrived.
+int sync_time_for_follow_up(clock_source_private_data *clock_private_info, char *buf, ssize_t recv_len,
+                            uint64_t *sync_time) {
+  int response = 0;
+  if ((recv_len >= 0) && ((size_t)recv_len >= sizeof(struct ptp_follow_up_message))) {
+    struct ptp_common_message_header *header = (struct ptp_common_message_header *)buf;
+    if ((clock_private_info->sync_time_valid != 0) &&
+        (clock_private_info->sync_time_port == ntohs(header->sourcePortID)) &&
+        (clock_private_info->sync_time_sequence_id == ntohs(header->sequenceId))) {
+      *sync_time = clock_private_info->sync_time;
+      clock_private_info->sync_time_valid = 0; // a Sync is used once
+      response = 1;
+    } else {
+      debug(3, "No Sync from %s, PTP port %u, for Follow_Up %u -- not used for timing.", clock_private_info->ip,
+            (unsigned int)ntohs(header->sourcePortID), (unsigned int)ntohs(header->sequenceId));
+    }
+  }
+  return response;
+}
+
 void handle_sync(char *buf, ssize_t recv_len, clock_source_private_data *clock_private_info,
-                 __attribute__((unused)) uint64_t reception_time) {
+                 uint64_t reception_time) {
   /*
     // diagnostic -- decide whether to delay the processing of the follow_up to simulate a noisy
     network if (drand48() < 0.015) {
@@ -439,7 +588,7 @@ void handle_sync(char *buf, ssize_t recv_len, clock_source_private_data *clock_p
   */
 
   if (clock_private_info->clock_id == 0) {
-    debug(2, "Sync received before announcement -- discarded.");
+    debug(3, "Sync received before announcement -- discarded.");
   } else {
     if ((recv_len >= 0) && ((size_t)recv_len >= sizeof(struct ptp_sync_message))) {
       // debug_print_buffer(1, buf, recv_len);
@@ -465,6 +614,20 @@ void handle_sync(char *buf, ssize_t recv_len, clock_source_private_data *clock_p
         debug(1, "Sync correction field is non-zero: %" PRId64 " ns.", correction_field);
 
       correction_field = correction_field / 65536; // might be signed
+
+      // remember when it arrived, for its Follow_Up
+      clock_private_info->sync_time = reception_time;
+      clock_private_info->sync_time_port = ntohs(msg->header.sourcePortID);
+      clock_private_info->sync_time_sequence_id = ntohs(msg->header.sequenceId);
+      clock_private_info->sync_time_valid = 1;
+
+      if (debug_level() >= 3) { // the sequence numbers are only checked for the log
+        ptp_stream *stream = stream_for_port(clock_private_info, ntohs(msg->header.sourcePortID));
+        if (stream != NULL)
+          check_sequence("Syncs", clock_private_info->ip, stream->port, &stream->sync_seen,
+                         &stream->last_sync_sequence_id, &stream->syncs_missing,
+                         ntohs(msg->header.sequenceId));
+      }
     } else {
       debug(1, "Sync message is too small to be valid.");
     }
@@ -517,7 +680,7 @@ int clock_has_slowed(clock_source_private_data *record, uint64_t reception_time,
 // interval request). The interval fields are as I understand 802.1AS; the data is logged in hex too.
 void handle_signaling(char *buf, ssize_t recv_len, clock_source_private_data *record) {
   const ssize_t first_tlv = 44;
-  if (recv_len >= first_tlv + 4) {
+  if ((debug_level() >= 1) && (recv_len >= first_tlv + 4)) { // it is all for the log
     size_t body_length = (size_t)(recv_len - first_tlv);
     size_t compared = body_length < sizeof(record->last_signaling) ? body_length
                                                                     : sizeof(record->last_signaling);
@@ -602,12 +765,19 @@ void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *cl
   // writes its own shared memory interface.
   client_record *client = &clients[client_id];
   if (clock_private_info->clock_id == 0) {
-    debug(2, "Follow_Up received before announcement -- discarded.");
+    debug(3, "Follow_Up received before announcement -- discarded.");
   } else {
     clock_private_info->announcements_without_followups = 0;
     if ((recv_len >= 0) && ((size_t)recv_len >= sizeof(struct ptp_follow_up_message))) {
       // debug_print_buffer(1, buf, recv_len);
       struct ptp_follow_up_message *msg = (struct ptp_follow_up_message *)buf;
+      if (debug_level() >= 3) { // the sequence numbers are only checked for the log
+        ptp_stream *stream = stream_for_port(clock_private_info, ntohs(msg->header.sourcePortID));
+        if (stream != NULL)
+          check_sequence("Follow_Ups", clock_private_info->ip, stream->port, &stream->follow_up_seen,
+                         &stream->last_follow_up_sequence_id, &stream->follow_ups_missing,
+                         ntohs(msg->header.sequenceId));
+      }
       uint16_t seconds_hi = nctohs(&msg->follow_up.preciseOriginTimestamp[0]);
       uint32_t seconds_low = nctohl(&msg->follow_up.preciseOriginTimestamp[2]);
       uint32_t nanoseconds = nctohl(&msg->follow_up.preciseOriginTimestamp[6]);
@@ -671,7 +841,6 @@ void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *cl
       // correction_field);
 
       correction_field = correction_field / 65536; // might be signed
-      clock_private_info->last_correction_field = correction_field;
       uint64_t correctedPreciseOriginTimestamp = preciseOriginTimestamp + correction_field;
       
       preciseOriginTimestamp = correctedPreciseOriginTimestamp;
@@ -683,7 +852,7 @@ void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *cl
       // already
       clock_private_info->announcements_without_followups = 0; // we've seen a followup
 
-      debug(2, "FOLLOWUP from %" PRIx64 ", %s.", clock_private_info->clock_id,
+      debug(3, "FOLLOWUP from %" PRIx64 ", %s.", clock_private_info->clock_id,
             &clock_private_info->ip);
       uint64_t offset = correctedPreciseOriginTimestamp - reception_time;
       if (clock_private_info->is_main_address != 0) {
@@ -699,7 +868,9 @@ void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *cl
         }
         // this only logs: nothing is done about a slowed or stopped clock
         double slowed_rate = 0.0;
-        if (clock_has_slowed(clock_private_info, reception_time, offset, &slowed_rate) != 0) {
+        if (debug_level() < 1) {
+          // nothing is logged, so nothing is checked
+        } else if (clock_has_slowed(clock_private_info, reception_time, offset, &slowed_rate) != 0) {
           debug(1, "The clock at %s has slowed or stopped.", clock_private_info->ip);
           debug(1, "It advanced %.3f seconds in each second of ours.", slowed_rate);
           debug(1, client->clock_is_active != 0 ? "The client is active." : "The client is not active.");
@@ -727,7 +898,7 @@ void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *cl
           clock_private_info->grandmasterIdentity) {
         clock_private_info->previous_offset_time = 0;
         if (clock_private_info->previous_offset_grandmaster == 0) {
-          debug(2, "grandmaster is %" PRIx64 ".", clock_private_info->grandmasterIdentity);
+          debug(3, "grandmaster is %" PRIx64 ".", clock_private_info->grandmasterIdentity);
         } else {
           // logged at level 1 for the main address, and at level 2 for the others
           debug(clock_private_info->is_main_address != 0 ? 1 : 2,
@@ -787,9 +958,11 @@ void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *cl
         if (clock_private_info->previous_offset_time != 0) {
           time_since_previous_offset = reception_time - clock_private_info->previous_offset_time;
           jitter = offset - clock_private_info->previous_offset;
-          int64_t absolute_jitter = (jitter < 0) ? -jitter : jitter;
-          clock_private_info->jitter_estimate +=
-              (absolute_jitter - clock_private_info->jitter_estimate) / 16;
+          if (statistics_requested != 0) { // the estimate is only for the statistics
+            int64_t absolute_jitter = (jitter < 0) ? -jitter : jitter;
+            clock_private_info->jitter_estimate +=
+                (absolute_jitter - clock_private_info->jitter_estimate) / 16;
+          }
         }
 
         // We take any positive or a limited negative jitter as a sync event in
@@ -835,7 +1008,7 @@ void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *cl
           }
         } else {
           if (clock_private_info->previous_offset_time == 0)
-            debug(2, "Clock %" PRIx64 " record (re)starting at %s.", clock_private_info->clock_id,
+            debug(3, "Clock %" PRIx64 " record (re)starting at %s.", clock_private_info->clock_id,
                   clock_private_info->ip);
           else
             debug(2,
@@ -851,7 +1024,7 @@ void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *cl
         }
 
         int64_t delta = smoothed_offset - offset;
-        debug(2,
+        debug(3,
               "Clock %" PRIx64 ", grandmaster %" PRIx64 ". Offset: %" PRIx64
               ", smoothed offset: %" PRIx64
               ". Smoothed Offset - Offset: %10.3f. Raw Precise Origin Timestamp: %" PRIx64
@@ -961,7 +1134,7 @@ void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *cl
             uint64_t huh = offset - lpt;
 
             debug_print_buffer(2, clock_private_info->ip, buf, (size_t)recv_len);
-            debug(2,
+            debug(3,
                   "Clock ID: %" PRIx64 ", %" PRIx64 ", %s, Origin: %016" PRIx64 ", LPT: %016" PRIx64
                   ", Offset: %016" PRIx64 ", Universal Offset: %016" PRIx64 ", packet length: %zd.",
                   clock_private_info->clock_id, last_tlv_clock, hex_string(lastGmPhaseChange, 12),
@@ -1050,7 +1223,7 @@ void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *cl
               memcpy(clock_private_info->last_gm_phase_change, lastGmPhaseChange, 12);
             }
 
-            debug(2,
+            debug(3,
                   "Follow_Up Information TLV -- "
                   "cumulativeScaledRateOffset: 0x%08x, "
                   "gmTimeBaseIndicator: %u, "

@@ -195,7 +195,7 @@ static void handle_line(control_connection *c, char *line, uint64_t now) {
       close_connection(c, "could not send the reply to HELLO");
       return;
     }
-    debug(1, "Control connection %u (pid %ld, uid %ld) opened for \"%s\".", c->serial, c->peer_pid,
+    debug(3, "Control connection %u (pid %ld, uid %ld) opened for \"%s\".", c->serial, c->peer_pid,
           c->peer_uid, name);
     return;
   }
@@ -214,7 +214,7 @@ static void handle_line(control_connection *c, char *line, uint64_t now) {
       close_connection(c, "too many unrecognised commands");
     return;
   }
-  debug(2, "Control connection %u (\"%s\"): \"%s\".", c->serial, get_client_name(c->client_id),
+  debug(3, "Control connection %u (\"%s\"): \"%s\".", c->serial, get_client_name(c->client_id),
         line);
   process_client_command(c->client_id, line, now);
 }

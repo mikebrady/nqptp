@@ -130,7 +130,7 @@ int get_client_id(char *client_shared_memory_interface_name) {
         // create the named smi interface
 
         // open a shared memory interface.
-        debug(2, "Create a shm interface named \"%s\"", clients[i].shm_interface_name);
+        debug(3, "Create a shm interface named \"%s\"", clients[i].shm_interface_name);
         clients[i].shm_fd = -1;
         clients[i].shared_memory = NULL;
 
@@ -194,7 +194,7 @@ int get_client_id(char *client_shared_memory_interface_name) {
   } else {
     debug(1, "no client_shared_memory_interface_name");
   }
-  debug(2, "get_client_id \"%s\" response %d", client_shared_memory_interface_name, response);
+  debug(3, "get_client_id \"%s\" response %d", client_shared_memory_interface_name, response);
   return response;
 }
 
@@ -277,7 +277,7 @@ int create_clock_source_record(char *sender_string,
       clocks_private_info[i].family = family;
       clocks_private_info[i].monitoring_start_time = get_time_now();
       clocks_private_info[i].flags |= (1 << clock_is_in_use);
-      debug(2, "create record for ip: %s, family: %s.", &clocks_private_info[i].ip,
+      debug(3, "create record for ip: %s, family: %s.", &clocks_private_info[i].ip,
             clocks_private_info[i].family == AF_INET6 ? "IPv6" : "IPv4");
     } else {
       debug(1, "cannot getaddrinfo for ip: %s.", sender_string);

@@ -30,6 +30,40 @@ typedef enum { clock_is_in_use, clock_is_master } clock_flags;
 // expected every 0.25 seconds, so five Announces take about one second to arrive.
 #define ANNOUNCEMENTS_BEFORE_WAKEUP 5
 
+// What is known about the messages from one PTP port of an address. An address can send messages
+// from more than one PTP port, each with its own sequence numbers and its own Announce messages.
+// One of the streams, the principal, is the one that provides the timing.
+#define MAX_PTP_STREAMS 4
+typedef struct {
+  int in_use;
+  uint16_t port; // the PTP port number, from the header of each message
+  // the clock information in the latest Announce, for choosing the principal stream
+  int announce_seen;
+  uint8_t priority1;
+  uint32_t quality; // class, accuracy and variance together -- lower is better
+  uint8_t priority2;
+  uint64_t grandmaster_id;
+  uint16_t steps_removed;
+  // sequence numbers, checked only at debug level 3
+  int sync_seen;
+  uint16_t last_sync_sequence_id;
+  unsigned int syncs_missing;
+  int follow_up_seen;
+  uint16_t last_follow_up_sequence_id;
+  unsigned int follow_ups_missing;
+  // for --statistics: what is shown for the stream, and the counts since the last report
+  uint64_t packet_clock_id; // the clock identity in the latest message
+  uint64_t statistics_grandmaster_id;
+  int statistics_steps_valid;
+  uint16_t statistics_steps;
+  uint32_t announces_received;
+  uint32_t syncs_received;
+  uint32_t follow_ups_received;
+  uint32_t signalings_received;
+  uint32_t managements_received;
+  uint32_t others_received; // messages of any type other than Announce, Sync, Follow_Up, Signaling and Management
+} ptp_stream;
+
 typedef struct {
   char ip[64]; // 64 is nicely aligned and bigger than INET6_ADDRSTRLEN (46)
   int family;  // AF_INET or AF_INET6
@@ -64,25 +98,15 @@ typedef struct {
   int is_main_address; // 1 for the first address in the timing peer list, the one used for timing;
                        // 0 for the others, which are only watched for Follow_Up messages
 
-  // counts of the messages received since the last statistics report, for --statistics
   // reference sample for detecting a grandmaster clock that has slowed or stopped
   int slow_ref_valid;
   uint64_t slow_ref_grandmaster, slow_ref_time;
   int64_t slow_ref_offset;
   int slow_reported;       // the main address's clock has been logged as slowed or stopped
   int follow_ups_missing;  // the main address's Follow_Ups have been logged as disappeared
-  int64_t last_correction_field; // the correction field of the latest Follow_Up, in nanoseconds
   int64_t jitter_estimate;       // a running estimate of the size of the jitter in the offset, in nanoseconds
   uint64_t last_packet_clock_id; // the clock identity in the latest message from this address
   uint64_t last_grandmaster_id;  // the grandmaster identity in the latest Announce from this address
-  int last_steps_removed_valid;  // set when an Announce has been received from this address
-  uint16_t last_steps_removed;   // the steps removed in the latest Announce from this address
-  uint32_t signalings_received;
-  uint32_t managements_received;
-  uint32_t others_received; // messages of any type other than Announce, Sync, Follow_Up, Signaling and Management
-  uint32_t announces_received;
-  uint32_t syncs_received;
-  uint32_t follow_ups_received;
   // To find out whether the Follow_Up Information TLV says by how much the time changes when the
   // grandmaster does, the TLV is logged when it changes, along with the change in the offset that
   // was actually measured when the grandmaster last changed.
@@ -98,6 +122,14 @@ typedef struct {
   int64_t last_grandmaster_jump; // the offset after, minus the offset before, the grandmaster changed
   int64_t last_grandmaster_jump_interval; // the time between the samples it was calculated from, in nanoseconds
   uint64_t monitoring_start_time; // when monitoring of this address began
+  ptp_stream streams[MAX_PTP_STREAMS]; // one for each PTP port that has sent a message
+  // the arrival of the latest Sync from the principal PTP port, for timing its Follow_Up
+  int sync_time_valid;
+  uint16_t sync_time_port;
+  uint16_t sync_time_sequence_id;
+  uint64_t sync_time;
+  int principal_valid;                 // set when a principal stream has been chosen
+  uint16_t principal_port;             // the PTP port of the stream that provides the timing
   int first_follow_up_logged; // set when the first Follow_Up from this address has been logged
 
 } clock_source_private_data;
