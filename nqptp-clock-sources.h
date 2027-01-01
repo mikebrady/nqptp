@@ -56,6 +56,15 @@ typedef struct {
   int identical_previous_preciseOriginTimestamp_count;
   int wakeup_sent;
 
+  // these are for managing when Announces, or messages from this ip, are being lost
+  uint64_t sender_clock_id;        // the identity in the latest message from this ip itself
+  uint64_t direct_follow_up_time;  // when a Follow_Up last came from this ip itself
+  uint64_t candidate_clock_id;     // the identity in the Follow_Ups received before any Announce
+  int candidate_follow_ups;        // how many of them in a row agree with the first
+  uint64_t candidate_start_time;   // when the first of them arrived
+  uint64_t candidate_start_offset; // the offset given by the first of them
+  int clock_is_assumed;            // the grandmaster is assumed and not yet given by an Announce
+
 } clock_source_private_data;
 
 // information on each client

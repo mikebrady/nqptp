@@ -195,6 +195,95 @@ void handle_control_port_messages(char *buf, ssize_t recv_len, uint64_t receptio
   }
 }
 
+// The caller must ensure that there is a complete header.
+static uint64_t message_clock_id(const char *buf) {
+  const struct ptp_common_message_header *header = (const struct ptp_common_message_header *)buf;
+  return (((uint64_t)nctohl(&header->clockIdentity[0])) << 32) + nctohl(&header->clockIdentity[4]);
+}
+
+void note_direct_message(const char *buf, clock_source_private_data *clock_private_info,
+                         uint64_t reception_time) {
+  clock_private_info->sender_clock_id = message_clock_id(buf);
+  if ((buf[0] & 0xF) == Follow_Up)
+    clock_private_info->direct_follow_up_time = reception_time;
+}
+
+// A sender can send one clock's messages from several of its addresses (an iPhone uses IPv4,
+// link-local and global IPv6), but only one of them is monitored. Some networks lose most of the
+// messages from some of the addresses. The Follow_Ups from the others carry the same clock identity
+// and give the same time, so use them if the monitored address isn't providing any.
+#define DIRECT_FOLLOW_UP_MISSING_AFTER 400000000L // Follow_Ups normally come every 0.125 seconds
+
+int find_clock_needing_follow_up(const char *buf, const clock_source_private_data *clocks_private,
+                                 uint64_t reception_time) {
+  uint64_t id = message_clock_id(buf);
+  if (((buf[0] & 0xF) != Follow_Up) || (id == 0))
+    return -1;
+  int c;
+  for (c = 0; c < MAX_CLOCKS; c++) {
+    const clock_source_private_data *record = &clocks_private[c];
+    uint64_t known_id = record->clock_id != 0 ? record->clock_id : record->sender_clock_id;
+    if (((record->flags & (1 << clock_is_in_use)) != 0) && (known_id == id) &&
+        ((record->direct_follow_up_time == 0) ||
+         ((int64_t)(reception_time - record->direct_follow_up_time) >
+          DIRECT_FOLLOW_UP_MISSING_AFTER)))
+      return c;
+  }
+  return -1;
+}
+
+// Follow_Ups can't normally be used until an Announce says which clock is the grandmaster. If
+// Announces are being lost, that can take a very long time. So, if no Announce has come within a
+// second of the first Follow_Up, and a few Follow_Ups in a row have agreed with the first,
+// assume that the sender is its own grandmaster. An Announce, when it comes, replaces the
+// assumption -- see handle_announce().
+// Return non-zero if the clock can now be used.
+#define ASSUME_CLOCK_AFTER 1000000000L      // nanoseconds from the first Follow_Up
+#define ASSUME_CLOCK_FOLLOW_UPS 4           // this many in a row must agree...
+#define ASSUME_CLOCK_TOLERANCE 200000000L   // ...to within this many nanoseconds
+
+static int assume_clock_from_follow_ups(clock_source_private_data *record, const char *buf,
+                                        ssize_t recv_len, uint64_t reception_time) {
+  if ((recv_len < 0) || ((size_t)recv_len < sizeof(struct ptp_follow_up_message)))
+    return 0;
+  const struct ptp_follow_up_message *msg = (const struct ptp_follow_up_message *)buf;
+  uint64_t id = message_clock_id(buf);
+  uint64_t origin = (((uint64_t)nctohs(&msg->follow_up.preciseOriginTimestamp[0])) << 32) +
+                    nctohl(&msg->follow_up.preciseOriginTimestamp[2]);
+  origin = origin * 1000000000L + nctohl(&msg->follow_up.preciseOriginTimestamp[6]);
+  if ((id == 0) || (origin == 0))
+    return 0;
+  uint64_t offset = origin - reception_time;
+  // Compare with the first of them, not the last, so that a clock that has stopped, or is running
+  // slowly, is caught, as well as one that jumps.
+  int64_t change = (int64_t)(offset - record->candidate_start_offset);
+  if ((record->candidate_follow_ups == 0) || (record->candidate_clock_id != id) ||
+      (change > ASSUME_CLOCK_TOLERANCE) || (change < -ASSUME_CLOCK_TOLERANCE)) {
+    record->candidate_clock_id = id;
+    record->candidate_follow_ups = 1;
+    record->candidate_start_time = reception_time;
+    record->candidate_start_offset = offset;
+  } else {
+    record->candidate_follow_ups++;
+  }
+  if ((record->candidate_follow_ups < ASSUME_CLOCK_FOLLOW_UPS) ||
+      ((int64_t)(reception_time - record->candidate_start_time) < ASSUME_CLOCK_AFTER))
+    return 0;
+  record->clock_id = id;
+  record->grandmasterIdentity = id;
+  record->grandmasterPriority1 = 248; // the default priorities, in case the clock must be woken
+  record->grandmasterPriority2 = 248;
+  record->clock_is_assumed = 1;
+  // its Follow_Ups are arriving, so it's awake. Don't disturb it when an Announce does come.
+  record->wakeup_sent = 1;
+  debug(1,
+        "No Announce from clock %" PRIx64 " at %s after %.3f seconds and %d Follow_Ups. Assume it "
+        "is its own grandmaster.",
+        id, record->ip, 1e-9 * (double)(reception_time - record->candidate_start_time),
+        record->candidate_follow_ups);
+  return 1;
+}
+
 void handle_announce(char *buf, ssize_t recv_len, clock_source_private_data *clock_private_info,
                      __attribute__((unused)) uint64_t reception_time) {
   // debug_print_buffer(1, buf, (size_t) recv_len);
@@ -230,6 +319,15 @@ void handle_announce(char *buf, ssize_t recv_len, clock_source_private_data *clo
     uint16_t offsetScaledLogVariance = clockQuality & 0xffff;
     uint16_t stepsRemoved = ntohs(msg->announce.stepsRemoved);
     uint16_t sourcePortID = ntohs(msg->header.sourcePortID);
+
+    if (clock_private_info->clock_is_assumed != 0) {
+      clock_private_info->clock_is_assumed = 0;
+      debug(1, "An Announce for clock %" PRIx64 " has arrived. Its grandmaster is %" PRIx64 ", %s.",
+            packet_clock_id, grandmaster_clock_id,
+            grandmaster_clock_id == clock_private_info->grandmasterIdentity
+                ? "as assumed"
+                : "not what was assumed");
+    }
 
     clock_private_info->grandmasterIdentity = grandmaster_clock_id;
     clock_private_info->grandmasterPriority1 = msg->announce.grandmasterPriority1;
@@ -302,7 +400,8 @@ void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *cl
   // clock in its own timing peer group; each keeps its own smoothing state and
   // writes its own shared memory interface.
   client_record *client = &clients[client_id];
-  if (clock_private_info->clock_id == 0) {
+  if ((clock_private_info->clock_id == 0) &&
+      (assume_clock_from_follow_ups(clock_private_info, buf, recv_len, reception_time) == 0)) {
     debug(2, "Follow_Up received before announcement -- discarded.");
   } else {
     clock_private_info->announcements_without_followups = 0;

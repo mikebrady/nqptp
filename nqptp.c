@@ -413,6 +413,7 @@ int main(int argc, char **argv) {
                     clocks_private[the_clock].time_of_last_use =
                         packet_time; // for garbage collection
                     // debug_print_buffer(1, sender_string, buf, recv_len); 
+                    note_direct_message(buf, &clocks_private[the_clock], packet_time);
                     switch (buf[0] & 0xF) {
                     case Announce:
                       handle_announce(buf, recv_len, &clocks_private[the_clock], packet_time);
@@ -429,7 +430,14 @@ int main(int argc, char **argv) {
                                          recv_len); // unusual messages will have debug level 1.
                       break;
                     }
-                  } // otherwise, just forget it for this client
+                  } else {
+                    // it may still be needed if Follow_Ups from a monitored address are being lost
+                    int c = find_clock_needing_follow_up(buf, clocks_private, packet_time);
+                    if (c != -1) {
+                      clocks_private[c].time_of_last_use = packet_time; // for garbage collection
+                      handle_follow_up(buf, recv_len, &clocks_private[c], client_id, packet_time);
+                    } // otherwise, just forget it for this client
+                  }
                 }
               }
             }

@@ -24,6 +24,14 @@
 #include "nqptp-clock-sources.h"
 #include <sys/types.h>
 
+// Note the clock identity, and the time of a Follow_Up, in a message from a monitored address.
+void note_direct_message(const char *buf, clock_source_private_data *clock_private_info,
+                         uint64_t reception_time);
+
+// Find a clock that needs a Follow_Up that came from an address that isn't being monitored, or -1.
+int find_clock_needing_follow_up(const char *buf, const clock_source_private_data *clocks_private,
+                                 uint64_t reception_time);
+
 void handle_announce(char *buf, ssize_t recv_len, clock_source_private_data *clock_private_info,
                      uint64_t reception_time);
 
