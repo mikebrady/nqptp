@@ -101,7 +101,7 @@ typedef struct {
   void *private_data;
 } timed_task_t;
 
-#define TIMED_TASKS 2
+#define TIMED_TASKS 1
 
 timed_task_t timed_tasks[TIMED_TASKS];
 
@@ -142,16 +142,11 @@ void intHandler(__attribute__((unused)) int k) { termination_signal = SIGINT; }
 
 void termHandler(__attribute__((unused)) int k) { termination_signal = SIGTERM; }
 
-// Set by the --statistics option.
-int statistics_requested = 0;
-
-// How often the statistics are reported: ten seconds, in nanoseconds.
-#define STATISTICS_INTERVAL 10000000000L
-
-// set once the column headings of the statistics table have been logged
-static int statistics_heading_logged = 0;
+// when NQPTP started, for the sample time in the status reply
+uint64_t nqptp_start_time = 0;
 
 int main(int argc, char **argv) {
+  nqptp_start_time = get_time_now();
 #ifdef CONFIG_FOR_OPENBSD
   if (pledge("stdio rpath tmppath inet dns id", NULL) == -1) {
     die("pledge: %s", strerror(errno));
@@ -179,16 +174,11 @@ int main(int argc, char **argv) {
         debug_level = 2;
       } else if (strcmp(argv[i] + 1, "v") == 0) {
         debug_level = 1;
-      } else if (strcmp(argv[i] + 1, "-statistics") == 0) {
-        statistics_requested = 1;
       } else if (strcmp(argv[i] + 1, "h") == 0) {
         fprintf(stdout, "    -V     print version,\n"
                         "    -v     verbose log,\n"
                         "    -vv    more verbose log,\n"
                         "    -vvv   very verbose log,\n"
-                        "    --statistics  every ten seconds, log a table of how many Announce, Sync,\n"
-                        "           Follow_Up, Signaling, Management and other messages\n"
-                        "           arrived from each timing peer,\n"
                         "    -h     this help text.\n");
         exit(EXIT_SUCCESS);
       } else {
@@ -289,14 +279,6 @@ int main(int argc, char **argv) {
   timed_tasks[0].trigger_time = get_time_now() + 100000000; // start after 100 ms
   timed_tasks[0].private_data = NULL; // broadcasting_task walks every client itself
   timed_tasks[0].task = broadcasting_task;
-
-  // the statistics task is not started unless it is wanted -- a trigger time of zero means "off"
-  if (statistics_requested != 0) {
-    uint64_t statistics_task(uint64_t call_time, void *private_data);
-    timed_tasks[1].trigger_time = get_time_now() + STATISTICS_INTERVAL;
-    timed_tasks[1].private_data = NULL;
-    timed_tasks[1].task = statistics_task;
-  }
 
   // now, get down to business
   if (sockets_open_stuff.sockets_open > 0) {
@@ -457,22 +439,21 @@ int main(int argc, char **argv) {
                       // do nothing
                     } else if (is_timed_address(clocks_private, &clocks_private[the_clock],
                                                 packet_clock_id) == 0) {
-                      // not an address that is timed, so just note a Follow_Up and do nothing else
-                      if ((buf[0] & 0xF) == Follow_Up)
-                        note_follow_up(client_id, &clocks_private[the_clock]);
+                      // not an address that is timed, so just note a Sync and do nothing else
+                      if ((buf[0] & 0xF) == Sync)
+                        note_sync(client_id, &clocks_private[the_clock]);
                     } else {
                       // the main address, or an address of the main clock or of its grandmaster.
-                      // All are timed, but only the main address provides timing information (see
-                      // handle_follow_up).
+                      // All are counted, but only the main address is timed.
                       switch (buf[0] & 0xF) {
                       case Announce:
                         handle_announce(buf, recv_len, &clocks_private[the_clock], packet_time);
                         break;
                       case Follow_Up:
-                        note_follow_up(client_id, &clocks_private[the_clock]);
-                        // only the principal PTP port of an address provides timing
-                        if (is_principal_port(&clocks_private[the_clock],
-                                              ntohs(((struct ptp_common_message_header *)buf)->sourcePortID)) != 0) {
+                        // only the principal PTP port of the main address is timed
+                        if ((clocks_private[the_clock].is_main_address != 0) &&
+                            (is_principal_port(&clocks_private[the_clock],
+                                               ntohs(((struct ptp_common_message_header *)buf)->sourcePortID)) != 0)) {
                           // the time of the Sync is used, not the time of the Follow_Up
                           uint64_t sync_time = 0;
                           if (sync_time_for_follow_up(&clocks_private[the_clock], buf, recv_len, &sync_time) != 0)
@@ -480,12 +461,11 @@ int main(int argc, char **argv) {
                         }
                         break;
                       case Sync:
-                        if (is_principal_port(&clocks_private[the_clock],
-                                              ntohs(((struct ptp_common_message_header *)buf)->sourcePortID)) != 0)
+                        note_sync(client_id, &clocks_private[the_clock]);
+                        if ((clocks_private[the_clock].is_main_address != 0) &&
+                            (is_principal_port(&clocks_private[the_clock],
+                                               ntohs(((struct ptp_common_message_header *)buf)->sourcePortID)) != 0))
                           handle_sync(buf, recv_len, &clocks_private[the_clock], packet_time);
-                        break;
-                      case Signaling:
-                        handle_signaling(buf, recv_len, &clocks_private[the_clock]);
                         break;
                       default:
                         debug_print_buffer(2, sender_string, buf,
@@ -607,246 +587,6 @@ void send_awakening_announcement_sequence(const uint64_t clock_id, const char *c
   }
 }
 
-// Report how many Announce, Sync, Follow_Up, Signaling and Management messages have arrived from each address in each
-// client's timing peer group since the last report, and then start counting again.
-// The report is a table with one row per address. The main address is marked with an asterisk
-// in a column of its own, so that the other columns stay aligned.
-// The column headings are logged once, just before the first row.
-// "Other" counts every type of message except Announce, Sync, Follow_Up, Signaling and Management.
-// The Grandmaster, and the Steps to it, are those in the latest Announce from the address. The
-// grandmaster is all zeros, and the steps a hyphen, if no Announce has arrived.
-// A line "--" separates a table with more than one row from the tables before and after it.
-// Offset-uS is the difference, in microseconds, between the address's smoothed time offset and
-// the main address's (a hyphen for the main address itself), and Jitter is a running estimate of the size of the changes in the offset, also
-// in microseconds. Only the main address and the addresses of the main clock and of its grandmaster
-// are timed; the others show hyphens. Only the main address provides timing information.
-// The Clock ID is the identity in the latest message received from the address, which is all zeros
-// if no message has arrived from it.
-// This runs in the same thread as the message handling, so the counts need no locking.
-// An address that sent nothing is reported too, with zero counts. An address that is not relevant
-// to the client -- see clock_id_is_relevant() -- is not reported, and its counts are discarded.
-// An address is reported if it is in use and is relevant to the client.
-static int address_is_reported(clock_source_private_data *clocks_private, clock_source_private_data *record) {
-  return ((record->flags & (1 << clock_is_in_use)) != 0) &&
-         (clock_id_is_relevant(clocks_private, record, record->last_packet_clock_id) != 0);
-}
-
-// The PTP port streams of an address that are reported, one row each, lowest PTP port number first.
-// An address that has sent nothing has no streams, and is reported in a row of its own.
-// Returns the stream with the lowest PTP port number above "after", or NULL if there is none.
-static ptp_stream *next_stream_by_port(clock_source_private_data *record, int after) {
-  ptp_stream *next = NULL;
-  unsigned int i;
-  for (i = 0; i < MAX_PTP_STREAMS; i++) {
-    ptp_stream *candidate = &record->streams[i];
-    if ((candidate->in_use != 0) && ((int)candidate->port > after) &&
-        ((next == NULL) || (candidate->port < next->port)))
-      next = candidate;
-  }
-  return next;
-}
-
-// The number of rows an address has in the table.
-static int rows_for_record(clock_source_private_data *record) {
-  int rows = 0;
-  unsigned int i;
-  for (i = 0; i < MAX_PTP_STREAMS; i++) {
-    if (record->streams[i].in_use != 0)
-      rows++;
-  }
-  return rows > 0 ? rows : 1;
-}
-
-// Clear the counts of every stream of an address.
-static void clear_counts(clock_source_private_data *record) {
-  unsigned int i;
-  for (i = 0; i < MAX_PTP_STREAMS; i++) {
-    ptp_stream *stream = &record->streams[i];
-    stream->announces_received = 0;
-    stream->syncs_received = 0;
-    stream->follow_ups_received = 0;
-    stream->signalings_received = 0;
-    stream->managements_received = 0;
-    stream->others_received = 0;
-  }
-}
-
-// The number of rows the next table will have.
-static int rows_in_next_table(void) {
-  int rows = 0;
-  int client_id;
-  for (client_id = 0; client_id < MAX_CLIENTS; client_id++) {
-    if (client_is_in_use(client_id) != 0) {
-      int i;
-      for (i = 0; i < MAX_CLOCKS; i++) {
-        if (address_is_reported(clients[client_id].clocks_private, &clients[client_id].clocks_private[i]) != 0)
-          rows = rows + rows_for_record(&clients[client_id].clocks_private[i]);
-      }
-    }
-  }
-  return rows;
-}
-
-// The number of rows in the latest table that was logged, or 0 if none has been.
-static int previous_table_rows = 0;
-
-static void log_statistics_table(void) {
-  int rows_logged = 0;
-  int rows_to_log = rows_in_next_table();
-  // A "--" line separates tables only if at least one of them has more than one row.
-  // A table with more than one row ends with one, and a table with more than one row that follows
-  // a table with one row only starts with one.
-  if ((rows_to_log > 1) && (previous_table_rows == 1))
-    inform("--");
-  int client_id;
-  for (client_id = 0; client_id < MAX_CLIENTS; client_id++) {
-    if (client_is_in_use(client_id) != 0) {
-      clock_source_private_data *clocks_private = clients[client_id].clocks_private;
-      int i;
-      for (i = 0; i < MAX_CLOCKS; i++) {
-        clock_source_private_data *record = &clocks_private[i];
-        // an address that is not relevant to the client is not reported
-        if (address_is_reported(clocks_private, record) != 0) {
-          int rows_for_address = rows_for_record(record);
-          int last_port = -1;
-          int row;
-          for (row = 0; row < rows_for_address; row++) {
-            // the PTP port's stream, or none if the address has sent nothing
-            ptp_stream *stream = next_stream_by_port(record, last_port);
-            if (stream != NULL)
-              last_port = (int)stream->port;
-            // The principal stream is the one that provides the timing. Until one has been chosen,
-            // it is taken to be the first row.
-            int is_principal = (stream != NULL) &&
-                               (((record->principal_valid != 0) && (record->principal_port == stream->port)) ||
-                                ((record->principal_valid == 0) && (row == 0)));
-            // the clock identity in the latest message from the PTP port -- all zeros if none yet
-            char clock_text[32];
-            snprintf(clock_text, sizeof(clock_text), "%016" PRIx64, stream != NULL ? stream->packet_clock_id : 0);
-            // the grandmaster named in the latest Announce from the PTP port -- all zeros if none yet
-            char grandmaster_text[32];
-            snprintf(grandmaster_text, sizeof(grandmaster_text), "%016" PRIx64,
-                     stream != NULL ? stream->statistics_grandmaster_id : 0);
-            char steps_text[16] = "-";
-            if ((stream != NULL) && (stream->statistics_steps_valid != 0))
-              snprintf(steps_text, sizeof(steps_text), "%u", (unsigned int)stream->statistics_steps);
-            char port_text[16] = "-";
-            if (stream != NULL)
-              snprintf(port_text, sizeof(port_text), "%u", (unsigned int)stream->port);
-            // How the address's timing compares with the main address's, in microseconds: the
-            // difference between their smoothed offsets, and the running estimate of the jitter.
-            // They are hyphens for an address that is not being timed, and for a PTP port that is
-            // not the principal, which does not provide timing.
-            char offset_text[32] = "-";
-            char jitter_text[32] = "-";
-            clock_source_private_data *main_record = find_main_record(clocks_private);
-            // The offsets are shown only if both addresses are being timed. An address that was timed
-            // earlier, but no longer is, still has an old offset that must not be shown. If an address
-            // names a different grandmaster from the main address's, the difference in offsets will
-            // probably be very large, which shows up that unexpected condition.
-            // They are also hyphens if no Follow_Up arrived from the address in this interval, since
-            // they would only be left over from earlier.
-            // An offset is also left out if its address has been told of a new grandmaster, but has not
-            // yet had a Follow_Up from it, since the offset would still be for the old grandmaster.
-            int timed = (is_principal != 0) && (stream->follow_ups_received != 0) && (main_record != NULL) &&
-                        (record->previous_offset_time != 0) &&
-                        (main_record->previous_offset_time != 0) &&
-                        (is_timed_address(clocks_private, record, record->last_packet_clock_id) != 0);
-            if (timed != 0) {
-              snprintf(jitter_text, sizeof(jitter_text), "%.1f", 0.001 * record->jitter_estimate);
-              // the main address is the reference, so its own offset is always zero and is not shown
-              if ((record != main_record) && (record->previous_offset_grandmaster == record->grandmasterIdentity) &&
-                  (main_record->previous_offset_grandmaster == main_record->grandmasterIdentity)) {
-                int64_t difference = (int64_t)(record->previous_offset - main_record->previous_offset);
-                snprintf(offset_text, sizeof(offset_text), "%.1f", 0.001 * difference);
-              }
-            }
-            rows_logged++;
-            if (statistics_heading_logged == 0) {
-              statistics_heading_logged = 1;
-              char heading_tail[64] = "";
-              if (debug_level() >= 2) // the columns after Other need -vv
-                snprintf(heading_tail, sizeof(heading_tail), "  %1s  %9s  %9s", "|", "Offset-uS", "Jitter-uS");
-              inform("%-16s  %-16s  %2s  %-1s%-39s  %8s  %5s  %5s  %5s  %5s  %5s  %5s%s", "Clock ID", "Grandmaster",
-                     "St", "", "Address", "PTP Port", "ANNC", "SYNC", "FLUP", "SGNL", "MGMT", "Other", heading_tail);
-            }
-            char row_tail[96] = "";
-            if (debug_level() >= 2) // the columns after Other need -vv
-              snprintf(row_tail, sizeof(row_tail), "  %1s  %9s  %9s", "|", offset_text, jitter_text);
-            uint32_t counts[6] = {0, 0, 0, 0, 0, 0};
-            if (stream != NULL) {
-              counts[0] = stream->announces_received;
-              counts[1] = stream->syncs_received;
-              counts[2] = stream->follow_ups_received;
-              counts[3] = stream->signalings_received;
-              counts[4] = stream->managements_received;
-              counts[5] = stream->others_received;
-            }
-            inform("%-16s  %-16s  %2s  %-1s%-39s  %8s  %5" PRIu32 "  %5" PRIu32 "  %5" PRIu32 "  %5" PRIu32
-                   "  %5" PRIu32 "  %5" PRIu32 "%s",
-                   clock_text, grandmaster_text, steps_text,
-                   ((record->is_main_address != 0) && (is_principal != 0)) ? "*" : "", record->ip, port_text,
-                   counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], row_tail);
-          }
-        }
-        // every address starts counting again, whether or not it was reported
-        clear_counts(record);
-      }
-    }
-  }
-  if (rows_logged > 1)
-    inform("--"); // a dividing line, to mark the end of this multi-line set of statistics
-  if (rows_logged != 0)
-    previous_table_rows = rows_logged;
-}
-
-// The total number of PTP messages of all types received from all addresses since the counts were last cleared.
-static uint64_t messages_received_in_total(void) {
-  uint64_t total = 0;
-  int client_id;
-  for (client_id = 0; client_id < MAX_CLIENTS; client_id++) {
-    if (client_is_in_use(client_id) != 0) {
-      int i;
-      for (i = 0; i < MAX_CLOCKS; i++) {
-        clock_source_private_data *record = &clients[client_id].clocks_private[i];
-        unsigned int j;
-        for (j = 0; j < MAX_PTP_STREAMS; j++) {
-          const ptp_stream *stream = &record->streams[j];
-          total += (uint64_t)stream->announces_received + stream->syncs_received +
-                   stream->follow_ups_received + stream->signalings_received +
-                   stream->managements_received + stream->others_received;
-        }
-      }
-    }
-  }
-  return total;
-}
-
-// Reports are made every STATISTICS_INTERVAL. If no PTP message at all arrived in an interval,
-// the table is not logged. A line "..." is logged instead, if any table has been logged before, and
-// nothing more is logged until a message arrives. The task then looks every STATISTICS_POLL for the first message, and the
-// next interval starts when that message is found, counting from it, since the counts were zero.
-static int statistics_idle = 0;
-#define STATISTICS_POLL 100000000L // nanoseconds
-
-uint64_t statistics_task(uint64_t call_time, __attribute__((unused)) void *private_data) {
-  uint64_t next_call = call_time + STATISTICS_INTERVAL;
-  if (messages_received_in_total() != 0) {
-    if (statistics_idle != 0)
-      statistics_idle = 0; // the first message since the gap: the interval starts now
-    else
-      log_statistics_table();
-  } else {
-    if (statistics_idle == 0) {
-      statistics_idle = 1;
-      if (statistics_heading_logged != 0) // not before the very first table
-        inform("...");
-    }
-    next_call = call_time + STATISTICS_POLL;
-  }
-  return next_call;
-}
-
 #define SYNCS_MISSING_AFTER 2000000000L // nanoseconds
 
 uint64_t broadcasting_task(uint64_t call_time, __attribute__((unused)) void *private_data) {
@@ -860,19 +600,19 @@ uint64_t broadcasting_task(uint64_t call_time, __attribute__((unused)) void *pri
     clock_source_private_data *clocks_private = clients[client_id].clocks_private;
     int i;
     for (i = 0; i < MAX_CLOCKS; i++) {
-      if (clocks_private[i].announcements_without_followups == ANNOUNCEMENTS_BEFORE_WAKEUP) {
-        if (clocks_private[i].follow_up_number == 0) {
+      if (clocks_private[i].announcements_without_syncs == ANNOUNCEMENTS_BEFORE_WAKEUP) {
+        if (clocks_private[i].sync_number == 0) {
           // send an Announce message to attempt to waken this silent PTP clock by
           // getting it to negotiate with an apparently better clock
           // that then immediately sends another Announce message indicating that it's inferior
-          // -- but only if no Follow_Up has been received from any of the sender's addresses.
+          // -- but only if no Sync has been received from any of the sender's addresses.
 
-          clocks_private[i].announcements_without_followups++; // +1 means done/parked
-          if (clients[client_id].first_follow_up_seen == 0) {
+          clocks_private[i].announcements_without_syncs++; // +1 means done/parked
+          if (clients[client_id].first_sync_seen == 0) {
             debug(1,
                   "Attempt to awaken a silent clock %" PRIx64
-                  ", index %u, at follow_up_number %u at IP %s for client \"%s\".",
-                  clocks_private[i].clock_id, i, clocks_private[i].follow_up_number,
+                  ", index %u, at sync_number %u at IP %s for client \"%s\".",
+                  clocks_private[i].clock_id, i, clocks_private[i].sync_number,
                   clocks_private[i].ip, get_client_name(client_id));
             send_awakening_announcement_sequence(
                 clocks_private[i].clock_id, clocks_private[i].ip, clocks_private[i].family,
@@ -880,15 +620,15 @@ uint64_t broadcasting_task(uint64_t call_time, __attribute__((unused)) void *pri
           } else {
             debug(1,
                   "No attempt to awaken clock %" PRIx64
-                  " at IP %s for client \"%s\": a Follow_Up has been received from another address.",
+                  " at IP %s for client \"%s\": a Sync has been received from another address.",
                   clocks_private[i].clock_id, clocks_private[i].ip, get_client_name(client_id));
           }
         } else {
           debug(3,
                 "Silent clock %" PRIx64
-                " detected, index %u, at follow_up_number %u at IP %s for client \"%s\". No "
+                " detected, index %u, at sync_number %u at IP %s for client \"%s\". No "
                 "attempt to awaken it.",
-                clocks_private[i].clock_id, i, clocks_private[i].follow_up_number,
+                clocks_private[i].clock_id, i, clocks_private[i].sync_number,
                 clocks_private[i].ip, get_client_name(client_id));
         }
       }

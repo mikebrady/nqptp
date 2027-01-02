@@ -44,6 +44,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 #ifdef CONFIG_FOR_OPENBSD
@@ -78,7 +79,9 @@ typedef struct {
   int fd;          // -1 if this entry is not in use
   uint32_t serial; // never 0, never reused, so it identifies a connection for as long as we run
   uint64_t accepted_time;
-  int client_id; // -1 until a HELLO has been accepted
+  int client_id; // -1 until a HELLO or WATCH has been accepted
+  int watching;  // not zero if this connection only watches a client that another connection owns
+  uint32_t watched_owner; // the serial of the connection that owned the client when the watching began
   int bad_commands;
   size_t used;
   char buf[NQPTP_CONTROL_LINE_MAX];
@@ -135,6 +138,7 @@ static void close_connection(control_connection *c, const char *reason) {
   close(c->fd);
   c->fd = -1;
   c->client_id = -1;
+  c->watching = 0;
   c->used = 0;
 }
 
@@ -143,15 +147,16 @@ static void reject_connection(control_connection *c, const char *reply, const ch
   close_connection(c, reason);
 }
 
-// A line is "HELLO <version> <name>" at first, and a command thereafter.
+// A line is "HELLO <version> <name>" or "WATCH <version> <name>" at first, and a command thereafter.
 static void handle_line(control_connection *c, char *line, uint64_t now) {
   if (c->client_id == -1) {
     char *rest = line;
     char *word = strsep(&rest, " ");
     char *version = (rest != NULL) ? strsep(&rest, " ") : NULL;
     char *name = (rest != NULL) ? strsep(&rest, " ") : NULL;
-    if ((word == NULL) || (strcmp(word, "HELLO") != 0) || (version == NULL) || (name == NULL) ||
-        (rest != NULL)) {
+    int is_watch = ((word != NULL) && (strcmp(word, "WATCH") == 0)) ? 1 : 0;
+    if ((word == NULL) || ((strcmp(word, "HELLO") != 0) && (is_watch == 0)) || (version == NULL) ||
+        (name == NULL) || (rest != NULL)) {
       warn("Control connection %u: expected a HELLO.", c->serial);
       reject_connection(c, "ERR protocol\n", "no valid HELLO");
       return;
@@ -175,6 +180,26 @@ static void handle_line(control_connection *c, char *line, uint64_t now) {
       return;
     }
     int client_id = find_client_by_name(name);
+    if (is_watch != 0) {
+      // a watcher can only ask for the status of a client that exists and is owned by a connection
+      if ((client_id == -1) || (clients[client_id].owner_connection == 0)) {
+        reject_connection(c, "ERR none\n", "no such client to watch");
+        return;
+      }
+      c->watching = 1;
+      c->watched_owner = clients[client_id].owner_connection;
+      c->client_id = client_id;
+      char reply[64];
+      snprintf(reply, sizeof(reply), "OK %d smi%u\n", NQPTP_CONTROL_PROTOCOL_VERSION,
+               (unsigned int)NQPTP_SHM_STRUCTURES_VERSION);
+      if (send_reply(c, reply) != 0) {
+        close_connection(c, "could not send the reply to WATCH");
+        return;
+      }
+      debug(3, "Control connection %u (pid %ld, uid %ld) is watching \"%s\".", c->serial, c->peer_pid,
+            c->peer_uid, name);
+      return;
+    }
     if (client_id != -1) {
       warn("Control connection %u: \"%s\" is already in use by connection %u.", c->serial, name,
            clients[client_id].owner_connection);
@@ -200,12 +225,22 @@ static void handle_line(control_connection *c, char *line, uint64_t now) {
     return;
   }
 
-  // a command: T [ip ...], B, E or P
+  // A watcher can only ask for the status, and only while the client it watches is still the same one.
+  if ((c->watching != 0) && (clients[c->client_id].owner_connection != c->watched_owner)) {
+    reject_connection(c, "ERR gone\n", "the client being watched has gone");
+    return;
+  }
+
+  // a command: T [ip ...], B, E, P or S
   int command_is_ok = 0;
-  if ((line[0] == 'T') && ((line[1] == '\0') || (line[1] == ' ')))
+  if ((line[0] == 'S') && ((line[1] == '\0') || (strcmp(line, "S keep") == 0)))
     command_is_ok = 1;
-  else if (((line[0] == 'B') || (line[0] == 'E') || (line[0] == 'P')) && (line[1] == '\0'))
-    command_is_ok = 1;
+  else if (c->watching == 0) {
+    if ((line[0] == 'T') && ((line[1] == '\0') || (line[1] == ' ')))
+      command_is_ok = 1;
+    else if (((line[0] == 'B') || (line[0] == 'E') || (line[0] == 'P')) && (line[1] == '\0'))
+      command_is_ok = 1;
+  }
   if (command_is_ok == 0) {
     c->bad_commands++;
     warn("Control connection %u (\"%s\"): unrecognised command.", c->serial,
@@ -216,7 +251,19 @@ static void handle_line(control_connection *c, char *line, uint64_t now) {
   }
   debug(3, "Control connection %u (\"%s\"): \"%s\".", c->serial, get_client_name(c->client_id),
         line);
-  process_client_command(c->client_id, line, now);
+  if (line[0] == 'S') {
+    // the only command that has a reply
+    char *reply = make_status_reply(c->client_id, now, line[1] == '\0' ? 0 : 1);
+    if (reply == NULL) {
+      close_connection(c, "could not make the status reply");
+    } else {
+      if (send_reply(c, reply) != 0)
+        close_connection(c, "could not send the status reply");
+      free(reply);
+    }
+  } else {
+    process_client_command(c->client_id, line, now);
+  }
 }
 
 static void read_connection(control_connection *c, uint64_t now) {
@@ -301,6 +348,7 @@ static void accept_connections(uint64_t now) {
       next_serial = 1;
     c->accepted_time = now;
     c->client_id = -1;
+    c->watching = 0;
     c->peer_uid = -1;
     c->peer_pid = -1;
 #ifdef SO_PEERCRED

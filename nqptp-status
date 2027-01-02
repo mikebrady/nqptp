@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+# Watch the status that NQPTP holds for an existing client, such as Shairport Sync, using the "S" command.
+import argparse, socket, sys, time
+
+SOCKET = "/var/run/nqptp/control"
+
+DESCRIPTION = """\
+Watch the status of the timing peers that NQPTP holds for an existing client, and print it at intervals.
+
+The client is named by its shared memory interface name, which is /nqptp for Shairport Sync unless it
+has been given another. The script asks NQPTP for the client's status, with NQPTP's "S" command, over a
+connection that only watches: it can not change the client's timing peers or anything else about it.
+If there is no such client -- Shairport Sync is not running, or has not started timing yet -- it says so.
+
+The counts in the reply are cumulative since each address was first monitored. The W line, in
+microseconds, covers the time since the client, or a watcher that does not use -k, last restarted the
+measuring window. By default this script only looks: it sends "S keep", which leaves the window alone, so it
+does not disturb a client that reads the status itself. With -r it restarts the window at the end of each
+interval, and so the W line then covers just that interval.
+
+The reply is described in nqptp-shm-structures.h.
+"""
+
+def main():
+    parser = argparse.ArgumentParser(description=DESCRIPTION, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("name", nargs="?", default="/nqptp", help="the client's shared memory interface name (default: %(default)s)")
+    parser.add_argument("-i", "--interval", type=float, default=10.0, metavar="SECONDS",
+                        help="seconds between looks (default: %(default)s)")
+    parser.add_argument("-c", "--count", type=int, default=0, metavar="COUNT",
+                        help="stop after COUNT looks (default: go on until stopped)")
+    parser.add_argument("-r", "--restart", action="store_true",
+                        help="restart the measuring window at each look, so that W covers just the interval")
+    parser.add_argument("-s", "--socket", default=SOCKET, metavar="PATH", help="the NQPTP control socket (default: %(default)s)")
+    args = parser.parse_args()
+
+    c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        c.connect(args.socket)
+    except OSError as e:
+        sys.stderr.write("Can not connect to NQPTP at %s: %s.\nIs NQPTP running?\n" % (args.socket, e.strerror))
+        return 1
+    f = c.makefile("rw", newline="\n")
+    f.write("WATCH 1 %s\n" % args.name); f.flush()
+    reply = f.readline().strip()
+    if not reply.startswith("OK"):
+        why = {"ERR none": " (there is no client named %s)" % args.name}.get(reply, "")
+        sys.stderr.write("NQPTP refused the connection: %s%s\n" % (reply or "no reply", why))
+        return 1
+    done = 0
+    try:
+        while args.count == 0 or done < args.count:
+            f.write("S\n" if args.restart else "S keep\n"); f.flush()
+            line = f.readline()
+            while line and line.strip() != "END":
+                print(line.rstrip())
+                line = f.readline()
+            if not line:
+                sys.stderr.write("NQPTP closed the connection: the client has probably gone.\n")
+                return 1
+            print("END"); sys.stdout.flush()
+            done += 1
+            if args.count == 0 or done < args.count:
+                time.sleep(args.interval)
+    except (KeyboardInterrupt, BrokenPipeError):
+        pass
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -40,10 +40,18 @@ int is_timed_address(clock_source_private_data *clocks_private,
 
 int clock_id_is_relevant(clock_source_private_data *clocks_private,
                          const clock_source_private_data *record, uint64_t id);
+// Make the text of the reply to an "S" command for a client. Unless "keep" is not zero, this also
+// starts a new measuring window. The reply is a malloc'd string, which the caller frees, or NULL if
+// there is no memory.
+char *make_status_reply(int client_id, uint64_t now, int keep);
+
+// When NQPTP started, on the clock that get_time_now() uses.
+extern uint64_t nqptp_start_time;
+
 int packet_clock_id_is_acceptable(int client_id, clock_source_private_data *clocks_private,
                                   int the_clock, uint64_t packet_clock_id, const char *address);
 
-// Count a received message, for the statistics. Announce, Sync, Follow_Up, Signaling and Management
+// Count a received message, for the status reply ("S" command). Announce, Sync, Follow_Up, Signaling and Management
 // messages are counted separately, and messages of any other type are counted together. The clock
 // identity in the message, and the grandmaster identity and steps removed if it is an Announce, are
 // remembered, whether or not the message is ignored.
@@ -51,10 +59,6 @@ int packet_clock_id_is_acceptable(int client_id, clock_source_private_data *cloc
 // is not counted.
 void count_message(clock_source_private_data *clock_private_info, int message_type, int accepted,
                    uint64_t packet_clock_id, const char *buf, ssize_t recv_len);
-
-// Set by the --statistics option. Without it, and without debug logging, nothing is gathered
-// for the statistics.
-extern int statistics_requested;
 
 // Find the record of a PTP port's stream of messages from an address, making one if there is room.
 // Returns NULL if there is no room.
@@ -66,8 +70,8 @@ int is_principal_port(clock_source_private_data *record, uint16_t port);
 int sync_time_for_follow_up(clock_source_private_data *clock_private_info, char *buf, ssize_t recv_len,
                             uint64_t *sync_time);
 
-// note, and log once, the first Follow_Up from any address of the client's timing peer group
-void note_follow_up(int client_id, clock_source_private_data *clock_private_info);
+// note a Sync, and log once the first Sync from any address of the client's timing peer group
+void note_sync(int client_id, clock_source_private_data *clock_private_info);
 
 void handle_announce(char *buf, ssize_t recv_len, clock_source_private_data *clock_private_info,
                      uint64_t reception_time);
@@ -85,8 +89,6 @@ void handle_follow_up(char *buf, ssize_t recv_len, clock_source_private_data *cl
 int clock_has_slowed(clock_source_private_data *record, uint64_t reception_time, uint64_t offset,
                      double *rate);
 
-// Log the TLVs of a Signaling message, at debug level 3, when the first is seen and when they change.
-void handle_signaling(char *buf, ssize_t recv_len, clock_source_private_data *clock_private_info);
 
 // process a "T", "B", "E" or "P" command (with any arguments) for a client
 void process_client_command(int client_id, char *args, uint64_t reception_time);

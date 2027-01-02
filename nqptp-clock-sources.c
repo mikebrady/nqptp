@@ -94,7 +94,9 @@ void reset_client_state(int client_id) {
   client->clock_is_active = 0;
   client->clock_validity_expiration_time = 0;
   client->reset_clock_smoothing = 0;
-  client->first_follow_up_seen = 0;
+  client->first_sync_seen = 0;
+  client->peer_group_generation = 0;
+  client->last_status_time = 0;
 }
 
 int get_client_id(char *client_shared_memory_interface_name) {
